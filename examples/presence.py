@@ -39,18 +39,20 @@ class Watcher(pygospel.GospelChat):
         print("%s  = %02x now %s" % (stamp(), peer.id, peer.best_name),
             flush=True)
 
-    def on_joined(self, peer):
-        print("%s  j %02x joined %04x" % (stamp(), peer.id, self.group),
+    def on_roster(self, group):
+        print("%s  g %s %s %s, %d of them" % (stamp(), group.where,
+            group.state, group.name or "-", len(group.members)), flush=True)
+
+    def on_member_join(self, group, peer):
+        print("%s  j %02x joined %s" % (stamp(), peer.id, group.where),
             flush=True)
 
-    def on_left(self, peer):
-        print("%s  l %02x left %04x" % (stamp(), peer.id, self.group),
+    def on_member_leave(self, group, peer):
+        print("%s  l %02x left %s" % (stamp(), peer.id, group.where),
             flush=True)
 
     def on_message(self, msg):
-        print("%s  > %02x@%s %s" % (stamp(), msg.peer,
-            "%04x" % msg.group if msg.group is not None else "-", msg.text),
-            flush=True)
+        print("%s  > %s %s" % (stamp(), msg.where, msg.text), flush=True)
 
     def on_offline(self):
         print("%s  ! the cathedral stopped answering" % stamp(), flush=True)
@@ -60,8 +62,6 @@ def main():
     ap = argparse.ArgumentParser(description="a gospel presence watcher")
     ap.add_argument("-c", "--config", required=True)
     ap.add_argument("-n", "--nickname", default="presence")
-    ap.add_argument("-g", "--group", type=lambda x: int(x, 16), default=0,
-        help="join this group too")
     ap.add_argument("-s", "--signals", action="store_true",
         help="only follow the devices that signal us")
     ap.add_argument("-i", "--interval", type=float, default=10.0,
@@ -70,9 +70,6 @@ def main():
     args = ap.parse_args()
 
     chat = Watcher(args.config, args.nickname, not args.signals)
-
-    if args.group:
-        chat.join(args.group)
 
     stop = []
     signal.signal(signal.SIGINT, lambda s, f: stop.append(True))
@@ -86,9 +83,9 @@ def main():
 
         if chat.running and int(time.time()) % max(1, int(args.interval)) == 0:
             around = chat.roster()
-            print("%s  %d peers, %d online%s" % (stamp(), len(around),
-                sum(1 for p in around if p.online),
-                ", group %04x" % chat.group if chat.group else ""),
+            print("%s  %d peers, %d online, %d groups" % (stamp(),
+                len(around), sum(1 for p in around if p.online),
+                sum(1 for g in chat.groups.values() if g.state == "open")),
                 flush=True)
             time.sleep(1)
 

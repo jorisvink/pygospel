@@ -9,9 +9,10 @@ Talk through a real cathedral with as many gospel chats as you give it.
                 ../../build/cathedral/cathedral/clients/gospel-02.conf
 
 The first chat pokes the others, one-to-one every five seconds and, if
---group is given, to the group every seven. It prints what each side hears
-and ends with a count of what arrived, so a run either works or says it did
-not. Real key exchange, real ambries, real relay.
+--group names one, into a group it owns with all the others as members
+every seven. It prints what each side hears and ends with a count of what
+arrived, so a run either works or says it did not. Real key exchange, real
+ambries, real relay.
 """
 
 import os
@@ -44,12 +45,10 @@ class Chat(pygospel.GospelChat):
         print("  [%02x] %s" % (self.spi, text), flush=True)
 
     def on_message(self, msg):
-        where = "%04x" % msg.group if msg.group is not None else "-"
-
         if msg.group is None:
             self.note("MSG from %02x: %s" % (msg.peer, msg.text))
         else:
-            self.note("MSG from %02x in %s: %s" % (msg.peer, where,
+            self.note("MSG from %02x in %s: %s" % (msg.peer, msg.where,
                 msg.text))
 
     def on_sent(self, ref, msg):
@@ -68,11 +67,14 @@ class Chat(pygospel.GospelChat):
         self.note("NAME %02x nick=%r name=%r%s" % (peer.id, peer.nick,
             peer.name, " (signed)" if peer.signed else ""))
 
-    def on_joined(self, peer):
-        self.note("JOINED %02x in %04x" % (peer.id, self.group))
+    def on_member_join(self, group, peer):
+        self.note("JOINED %02x in %s" % (peer.id, group.where))
 
-    def on_left(self, peer):
-        self.note("LEFT %02x from %04x" % (peer.id, self.group))
+    def on_member_leave(self, group, peer):
+        self.note("LEFT %02x from %s" % (peer.id, group.where))
+
+    def on_group_state(self, group):
+        self.note("GROUP %s is %s" % (group.where, group.state))
 
     def on_offline(self):
         self.note("OFFLINE")
@@ -81,8 +83,8 @@ class Chat(pygospel.GospelChat):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--seconds", type=float, default=30.0)
-    ap.add_argument("--group", type=lambda x: int(x, 16), default=0,
-        help="join this group in every chat and send to it")
+    ap.add_argument("--group", default="",
+        help="name of a group the first chat owns with the others in it")
     ap.add_argument("--text", default="blessed sanctum")
     ap.add_argument("--no-signals-all", action="store_true",
         help="only signal the devices we have a reason to reach")
@@ -95,15 +97,19 @@ def main():
 
     for path in args.config:
         chat = Chat(path, nickname="e" + os.path.basename(path)[-6:-5],
-            signal_all=not args.no_signals_all)
+            signal_all=not args.no_signals_all,
+            roster_cache=os.path.join(os.path.dirname(
+                os.path.abspath(path)), "groups.json"))
         chat.note("up as %02x, %d cathedral(s)" % (chat.spi,
             len(chat.cathedrals)))
         chats.append(chat)
 
-    if args.group:
-        for chat in chats:
-            chat.join(args.group)
-            chat.note("joined %04x" % chat.group)
+    grp = None
+
+    if args.group and len(chats) > 1:
+        grp = chats[0].group_create(name=args.group,
+            members=[c.spi for c in chats[1:]])
+        chats[0].note("group %s is ours" % grp.where)
 
     stop = []
     signal.signal(signal.SIGINT, lambda s, f: stop.append(True))
@@ -124,10 +130,10 @@ def main():
             chats[0].send(chats[1].spi, "direct #%d" % sent)
             sent += 1
 
-        if args.group and len(chats) > 1 and now - last_group > 7:
+        if grp is not None and now - last_group > 7:
             last_group = now
             try:
-                chats[0].send_group("group #%d" % sent)
+                grp.send("group #%d" % sent)
                 sent += 1
             except pygospel.GospelError as e:
                 chats[0].note("group send failed: %s" % e)
@@ -139,9 +145,9 @@ def main():
         st = chat.status()
         got = sum(1 for line in chat.log if line.startswith("MSG"))
 
-        print("%02x rx=%-8d tx=%-8d present=%-3d members=%-3d held=%-3d "
+        print("%02x rx=%-8d tx=%-8d present=%-3d groups=%-3d held=%-3d "
             "heard=%d" % (chat.spi, st["rx"], st["tx"], st["present"],
-                st["members"], st["held"], got))
+                len(st["groups"]), st["held"], got))
 
     for chat in chats:
         chat.close()

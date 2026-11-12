@@ -29,6 +29,9 @@ sys.modules["libkyrka"] = fakekyrka.Module(fakekyrka.Network())
 import agent  # noqa: E402
 import pygospel  # noqa: E402
 
+# Nothing here belongs in the real state directory.
+os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+
 agent.log = lambda text: None
 
 CONFIG = """\
@@ -66,34 +69,32 @@ def ok(what, condition):
         failures.append("%s: not true" % what)
 
 
+class Group:
+    """A group as the agent sees it, where and state are all it reads."""
+
+    def __init__(self, where="g0007", state="open"):
+        self.where = where
+        self.state = state
+
+
 class Chat:
     spi = 0x07
-    group = 0x0007
 
     def __init__(self):
         self.said = []
         self.typed = []
         self.images = []
 
-    def send(self, peer, text):
+    def send(self, target, text):
         self.said.append(text)
 
-    def reply(self, peer, text, msg):
+    def reply(self, target, text, msg):
         self.said.append(text)
 
-    def send_group(self, text):
-        self.said.append(text)
+    def send_image(self, target, path):
+        self.images.append((target, path))
 
-    def reply_group(self, text, msg):
-        self.said.append(text)
-
-    def send_image(self, peer, path):
-        self.images.append((peer, path))
-
-    def send_group_image(self, path):
-        self.images.append((None, path))
-
-    def typing(self, on, peer):
+    def typing(self, on, target=None):
         self.typed.append(on)
 
     def add_reader(self, fd, callback):
@@ -147,8 +148,11 @@ def opts(tmp, **kwargs):
 
 
 def message(text, author=0x02, group=None):
+    if isinstance(group, int):
+        group = Group("g%04x" % group)
+
     return types.SimpleNamespace(text=text, author=author, peer=author,
-        group=group, where="%02x" % author)
+        group=group, topic=None, where="%02x" % author)
 
 
 def permission(request_id="r1", command="rm -rf build"):
@@ -283,13 +287,9 @@ class Quoting(Chat):
         super().__init__()
         self.quoted = []
 
-    def reply(self, peer, text, msg):
+    def reply(self, target, text, msg):
         self.quoted.append((msg.text, text))
-        super().reply(peer, text, msg)
-
-    def reply_group(self, text, msg):
-        self.quoted.append((msg.text, text))
-        super().reply_group(text, msg)
+        super().reply(target, text, msg)
 
 
 def quiet_pi(tmp, key="p02", chat=None):
@@ -525,17 +525,17 @@ class Empty(Chat):
         super().__init__()
         self.around = False
 
-    def send_group(self, text):
-        if not self.around:
+    def send(self, target, text):
+        if isinstance(target, Group) and not self.around:
             raise pygospel.GospelError("no member of the group to send to")
 
-        super().send_group(text)
+        super().send(target, text)
 
-    def reply_group(self, text, msg):
-        if not self.around:
+    def reply(self, target, text, msg):
+        if isinstance(target, Group) and not self.around:
             raise pygospel.GospelError("no member of the group to send to")
 
-        super().reply_group(text, msg)
+        super().reply(target, text, msg)
 
 
 def test_group_answer_waits_for_somebody():
@@ -581,7 +581,7 @@ def test_answer_stays_out_of_another_group():
         chat = Chat()
         one = QuietPi(chat, "g0009", opts(tmp))
 
-        one.tell(message("job one", group=0x0009), "for the old group")
+        one.tell(message("job one", group=0x0007), "for the old group")
 
         check("not said", chat.said, [])
         check("not kept", one.unsent, [])
@@ -1306,8 +1306,8 @@ def test_image_in_a_group():
         one.running = message("draw it", group=0x0007)
         one.deliver("[image: plot.png]")
 
-        check("to the group", chat.images,
-            [(None, os.path.join(os.path.realpath(root), "plot.png"))])
+        check("to the group", [(t.where, p) for t, p in chat.images],
+            [("g0007", os.path.join(os.path.realpath(root), "plot.png"))])
 
 
 def test_brief_tells_about_images():
@@ -1320,6 +1320,9 @@ def test_brief_tells_about_images():
 
 def room(tmp, **kwargs):
     fakekyrka.install(pygospel, fakekyrka.Network())
+
+    # A cache of its own, so no room sees another room's groups.
+    os.environ["XDG_STATE_HOME"] = os.path.join(tmp, "gstate")
 
     fields = dict(group=0, signal_all=True, liturgy=None, allow={0x02},
         group_all=False, backend="claude")
@@ -2097,15 +2100,11 @@ def render_room(tmp, body=None, **kwargs):
     chat = room(tmp, **kwargs)
     chat.sent = []
 
-    def send_image(peer, path):
+    def send_image(target, path):
         with open(path, "rb") as f:
-            chat.sent.append((peer, f.read()))
-
-    def send_group_image(path):
-        send_image(None, path)
+            chat.sent.append((getattr(target, "where", target), f.read()))
 
     chat.send_image = send_image
-    chat.send_group_image = send_group_image
     chat.conversation = lambda msg: types.SimpleNamespace(
         feed=lambda msg: chat.fed.append(msg.text))
 
@@ -2255,16 +2254,19 @@ def test_render_in_a_group():
         wait_render(chat)
 
         check("to the group, no mention needed", chat.sent,
-            [(None, b"drawn")])
+            [("g0007", b"drawn")])
         chat.close()
 
 
-def test_render_stays_out_of_another_group():
+def test_render_stays_out_of_a_frozen_group():
     with tempfile.TemporaryDirectory() as tmp:
-        chat = render_room(tmp, 'printf drawn > "$1"', group=0x0007)
+        chat = render_room(tmp, 'printf drawn > "$1"')
 
-        asks(chat, "!render a cat", group=0x0007)
-        chat.group = 0x0009
+        msg = message("!render a cat", group=0x0007)
+        msg.mentions_me = False
+
+        agent.AgentChat.on_message(chat, msg)
+        msg.group.state = "left"
         wait_render(chat)
 
         check("not sent", chat.sent, [])

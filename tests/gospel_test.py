@@ -98,6 +98,9 @@ def fresh():
     net = fakekyrka.Network()
     fakekyrka.install(pygospel, net)
 
+    # A clean state dir per test, so no roster carries over by accident.
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+
     return net
 
 
@@ -153,7 +156,7 @@ def test_heartbeat():
     check("heartbeat typing", hb[35:36], b"\x00")
     check("heartbeat features", hb[36:37], b"\x00")
 
-    uid, nick, typing, features, _, _, have = \
+    uid, nick, typing, features, _, _, have, owner, group, topic = \
         pygospel.heartbeat_unpack(hb[11:])
 
     check("unpack have", have, 0)
@@ -161,6 +164,16 @@ def test_heartbeat():
     check("unpack nick", nick, b"bob".ljust(16, b"\x00"))
     check("unpack typing", typing, False)
     check("unpack features", features, 0)
+    check("unpack typing owner", owner, 0)
+    check("unpack typing group", group, 0)
+    check("unpack typing topic", topic, 0)
+
+    typed = pygospel.heartbeat_pack(b"\x08" * 8, "bob", False, 0,
+        typing_owner=0x03, typing_group=0xcafe, typing_topic=0xf00d)
+    _, _, _, _, _, _, _, owner, group, topic = \
+        pygospel.heartbeat_unpack(typed[11:])
+
+    check("typing fields on wire", (owner, group, topic), (3, 0xcafe, 0xf00d))
 
     # A peer that stops reading at the features must still be fine.
     short = pygospel.frame_pack(pygospel.HEARTBEAT_ID, pygospel.TYPE_HEARTBEAT,
@@ -263,8 +276,8 @@ def test_one_to_one():
         def on_name(self, peer):
             self.names.append(peer.nick)
 
-    one = Recorder(config(0x01), nickname="alice", p2p=False, group=0)
-    two = Recorder(config(0x02), nickname="bob", p2p=False, group=0)
+    one = Recorder(config(0x01), nickname="alice", p2p=False)
+    two = Recorder(config(0x02), nickname="bob", p2p=False)
 
     one.signaling.wanted = None
     pump([one, two])
@@ -276,7 +289,7 @@ def test_one_to_one():
     ok("one sees two", one.peer(0x02).present)
     ok("two sees one", two.peer(0x01).present)
 
-    ok("tunnel exists", one.peer(0x02).signal_tunnel is not None)
+    ok("tunnel exists", one.peer(0x02).tunnel is not None)
     ok("online", one.tunnel_online(0x02))
     ok("relay", one.link(0x02) == "relay")
 
@@ -330,7 +343,7 @@ def test_outbox():
             self.delivered.append(msg)
 
     # Two starts later, so One has to hold what it wrote.
-    one = Log(config(0x01), nickname="alice", p2p=False, group=0)
+    one = Log(config(0x01), nickname="alice", p2p=False)
     one.signal_all = True
 
     msg = one.send(0x02, "anyone there")
@@ -342,7 +355,7 @@ def test_outbox():
 
     ok("still held", len(one.peer(0x02).outbox) == 1)
 
-    two = Log(config(0x02), nickname="bob", p2p=False, group=0)
+    two = Log(config(0x02), nickname="bob", p2p=False)
     two.signal_all = True
 
     pump([one, two], rounds=8)
@@ -367,20 +380,20 @@ def test_duplicates():
         def on_message(self, msg):
             self.got.append(msg)
 
-    one = Counter(config(0x01), nickname="alice", p2p=False, group=0,
+    one = Counter(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    two = Counter(config(0x02), nickname="bob", p2p=False, group=0,
+    two = Counter(config(0x02), nickname="bob", p2p=False,
         signal_all=True)
 
     pump([one, two])
     one.send(0x02, "once")
 
     # Hand the same frame over again without the sender knowing.
-    tunnel = one.peer(0x02).signal_tunnel
+    tunnel = one.peer(0x02).tunnel
     held = tunnel.sendq[0] if tunnel.sendq else one.peer(0x02).outbox[0]
     frame = pygospel.frame_pack(held.msgid, pygospel.TYPE_TEXT,
         held.text.encode(), len(held.text.encode()))
-    peer = two.peer(0x01).signal_tunnel
+    peer = two.peer(0x01).tunnel
 
     for _ in range(3):
         peer.ctx.heaven_cb(peer.ctx, frame, 0, peer.ctx.heaven_udata) \
@@ -417,9 +430,9 @@ def test_no_auto_ack():
         def on_message(self, msg):
             self.got.append(msg)
 
-    one = Store(config(0x01), nickname="alice", p2p=False, group=0,
+    one = Store(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    two = Store(config(0x02), nickname="bob", p2p=False, group=0,
+    two = Store(config(0x02), nickname="bob", p2p=False,
         signal_all=True, auto_ack=False)
 
     pump([one, two])
@@ -464,9 +477,9 @@ def test_reply():
     def exchange(**kwargs):
         net = fresh()
 
-        one = Talker(config(0x01), nickname="alice", p2p=False, group=0,
+        one = Talker(config(0x01), nickname="alice", p2p=False,
             signal_all=True, **kwargs)
-        two = Talker(config(0x02), nickname="bob", p2p=False, group=0,
+        two = Talker(config(0x02), nickname="bob", p2p=False,
             signal_all=True, **kwargs)
 
         pump([one, two], rounds=8)
@@ -487,20 +500,17 @@ def test_reply():
 
         return one, two, question, answer
 
-    # Text only, nothing announced: a reply is just another message.
-    kwargs = dict(features=pygospel.FEATURES)
-    one, two, question, answer = exchange(**kwargs)
+    # Against a peer that announces no bits, a reply is just a message.
+    one, two, question, answer = exchange(features=0)
 
     check("reply carries no quote", answer.quote, None)
-    check("we announce nothing", two.features, pygospel.FEATURES)
-    check("peer announces nothing", two.peer(0x01).signal_tunnel.features,
-        pygospel.FEATURES)
+    check("peer announces nothing", two.peer(0x01).tunnel.features, 0)
 
     one.close()
     two.close()
 
     # Both sides take replies, so the quote survives.
-    one, two, question, answer = exchange(features=pygospel.FEATURE_REPLY)
+    one, two, question, answer = exchange()
 
     ok("reply quotes", answer.quote is not None)
     check("quote author", answer.quote.author, 0x01)
@@ -526,12 +536,12 @@ def test_typing():
             self.events = []
             super().__init__(*args, **kwargs)
 
-        def on_typing(self, peer, on):
+        def on_typing(self, peer, on, where):
             self.events.append((peer.id, on))
 
-    one = Watcher(config(0x01), nickname="alice", p2p=False, group=0,
+    one = Watcher(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    two = Watcher(config(0x02), nickname="bob", p2p=False, group=0,
+    two = Watcher(config(0x02), nickname="bob", p2p=False,
         signal_all=True)
 
     pump([one, two])
@@ -561,7 +571,7 @@ def test_typing_each_way():
     pump([one, two], rounds=10)
 
     sent = []
-    tunnel = two.peer(0x01).signal_tunnel
+    tunnel = two.peer(0x01).tunnel
     send_heartbeat = tunnel.send_heartbeat
 
     def counted():
@@ -610,7 +620,7 @@ def test_heartbeats_keep_going():
     pump([one, two], rounds=10)
 
     sent = []
-    tunnel = one.peer(0x02).signal_tunnel
+    tunnel = one.peer(0x02).tunnel
     send_heartbeat = tunnel.send_heartbeat
 
     def counted():
@@ -663,7 +673,7 @@ def test_cathedral_is_not_the_peer():
 
     pump([one, two], rounds=10)
 
-    tunnel = one.peer(0x02).signal_tunnel
+    tunnel = one.peer(0x02).tunnel
     before = tunnel.last_rx
 
     pygospel.time.sleep(1)
@@ -686,7 +696,7 @@ def test_silent_cathedral_keeps_a_direct_path():
 
     pump([chat, other], rounds=10)
 
-    tunnel = chat.peer(0x02).signal_tunnel
+    tunnel = chat.peer(0x02).tunnel
     direct = ("192.0.2.1", 4242)
     tunnel.addr = direct
 
@@ -717,7 +727,7 @@ def test_silent_cathedral_moves_a_relayed_tunnel():
 
     pump([chat, other], rounds=10)
 
-    tunnel = chat.peer(0x02).signal_tunnel
+    tunnel = chat.peer(0x02).tunnel
     chat.cathedrals.append(("192.0.2.2", 4242))
 
     ok("relayed first", tunnel.relay)
@@ -732,27 +742,36 @@ def test_silent_cathedral_moves_a_relayed_tunnel():
     other.close()
 
 
-def test_group_tunnel_does_not_stop_signaling_back():
+def test_group_copy_signal_backoff():
     fresh()
 
-    class Up:
-        alive = True
-
-    chat = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0)
+    chat = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False)
     target = chat.peer(0x02)
-    target.present = True
 
-    check("signal a peer that signals us", chat._signal_want(target), 1)
+    held = pygospel._Held(1, "for when you are back")
+    held.group = pygospel._GTag("text", 0x01, 0x99, 1)
+    held.since = pygospel._ms()
+    held.signal = pygospel._ms() + pygospel.GROUP_RETRY_EAGER
+    held.backoff = pygospel.GROUP_RETRY_START
+    held.retry = held.signal + held.backoff
 
-    target.group_tunnel = Up()
-    check("still signal it with a group tunnel", chat._signal_want(target), 1)
+    target.outbox.append(held)
 
-    target.signal_tunnel = Up()
-    check("not with its own tunnel up", chat._signal_want(target), 0)
+    ok("a fresh copy signals", chat._outbox_signal(target))
 
-    target.group_tunnel = None
-    target.signal_tunnel = None
+    held.signal = pygospel._ms() - 1000
+    check("quiet between the tries", chat._outbox_signal(target), False)
+
+    held.retry = pygospel._ms() - 1
+    ok("its turn comes again", chat._outbox_signal(target))
+    check("and the wait doubles", held.backoff,
+        pygospel.GROUP_RETRY_START * 2)
+
+    plain = pygospel._Held(2, "a real message")
+    target.outbox.append(plain)
+
+    ok("plain messages always signal", chat._outbox_signal(target))
+
     chat.close()
 
 
@@ -774,7 +793,7 @@ def test_reply_waits_for_heartbeat():
 
     pump([one, two], rounds=10)
 
-    tunnel = two.peer(0x01).signal_tunnel
+    tunnel = two.peer(0x01).tunnel
     tunnel.heard = False
 
     two.reply(0x01, "the answer", pygospel.Quote(0x01, 0x1234))
@@ -814,7 +833,7 @@ def test_answer_stays_in_order_past_a_waiting_reply():
 
     pump([one, two], rounds=10)
 
-    one.peer(0x02).signal_tunnel.close()
+    one.peer(0x02).tunnel.close()
 
     one.reply(0x02, "first", pygospel.Quote(0x02, 0x1234))
     one.send(0x02, "second")
@@ -842,7 +861,7 @@ def test_answer_stays_in_order_past_a_long_job():
 
     pump([one, two], rounds=pygospel.TUNNEL_IDLE // 1000 * 2)
 
-    check("the tunnel went idle", one.peer(0x02).signal_tunnel, None)
+    check("the tunnel went idle", one.peer(0x02).tunnel, None)
 
     one.reply(0x02, "first", prompts[0])
     one.send(0x02, "second")
@@ -861,7 +880,7 @@ def test_answer_stays_in_order_past_a_lost_frame():
 
     pump([one, two], rounds=10)
 
-    tunnel = one.peer(0x02).signal_tunnel
+    tunnel = one.peer(0x02).tunnel
     send_frame = tunnel.send_frame
     lost = []
 
@@ -891,43 +910,62 @@ def test_answer_stays_in_order_past_a_lost_frame():
     two.close()
 
 
+def group_pair():
+    """Alice owning a group with Bob in it, online, and what Bob got."""
+
+    got = []
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+
+    b.on_message = lambda msg: got.append(msg.text)
+
+    pump([a, b], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02])
+    pump([a, b], rounds=6)
+
+    return a, b, grp, got
+
+
 def test_group_answer_stays_in_order():
-    one, two, got = answer_pair(group=0x0007)
+    a, b, grp, got = group_pair()
 
-    pump([one, two], rounds=10)
+    pump([a, b], rounds=6)
 
-    tunnel = one.peer(0x02).group_tunnel
+    tunnel = a.peer(0x02).tunnel
     tunnel.heard = False
 
-    one.reply_group("first", pygospel.Quote(0x02, 0x1234))
-    one.send_group("second")
+    a.reply(grp, "first", pygospel.Quote(0x02, 0x1234))
+    a.send(grp, "second")
 
-    pump([one, two], rounds=30)
+    pump([a, b], rounds=30)
 
     check("in the order they were written", got, ["first", "second"])
 
-    one.close()
-    two.close()
+    a.close()
+    b.close()
 
 
 def test_group_message_waits_for_a_tunnel_that_is_down():
-    one, two, got = answer_pair(group=0x0007)
+    a, b, grp, got = group_pair()
 
-    pump([one, two], rounds=10)
+    pump([a, b], rounds=6)
 
-    tunnel = one.peer(0x02).group_tunnel
-    tunnel.last_rx = pygospel._ms() - pygospel.RX_TIMEOUT - 1
+    a.peer(0x02).tunnel.close()
 
-    ok("down", not tunnel.alive)
+    a.send(grp, "for when it is back")
 
-    one.send_group("for when it is back")
+    ok("the copy waits in the outbox", len(a.peer(0x02).outbox) == 1)
 
-    pump([one, two], rounds=20)
+    pump([a, b], rounds=20)
 
     check("it got there", got, ["for when it is back"])
 
-    one.close()
-    two.close()
+    a.close()
+    b.close()
 
 
 def test_reply_held_back_has_a_sensible_time():
@@ -935,7 +973,7 @@ def test_reply_held_back_has_a_sensible_time():
 
     pump([one, two], rounds=10)
 
-    one.peer(0x02).signal_tunnel.heard = False
+    one.peer(0x02).tunnel.heard = False
 
     msg = one.reply(0x02, "first", pygospel.Quote(0x02, 0x1234))
 
@@ -975,10 +1013,9 @@ def test_discoverable():
     check("b sees a", listed[0x02], [0x01])
     check("c sees neither", listed[0x03], [])
     check("status says so", a.status()["liturgy_group"], "0007")
-    check("no group chat out of it", a.group, 0)
-    check("nor any member", a.members(), [])
+    check("no groups out of it", a.groups, {})
 
-    check("no tunnel yet", a.peer(0x02).signal_tunnel, None)
+    check("no tunnel yet", a.peer(0x02).tunnel, None)
 
     b.open(0x01)
     pump([a, b], rounds=8)
@@ -1012,31 +1049,31 @@ def test_group_bot():
         def on_message(self, msg):
             self.got.append(msg)
 
-    bot = Member(config(0x07), nickname="pi", p2p=False,
-        features=pygospel.FEATURE_REPLY)
-    vigil = Member(config(0x02), nickname="joris", p2p=False, group=0x0007,
-        features=pygospel.FEATURE_REPLY)
+    bot = Member(config(0x07), nickname="pi", p2p=False)
+    vigil = Member(config(0x02), nickname="joris", p2p=False)
 
     pump([bot, vigil], rounds=4)
 
-    check("not in it yet", bot.members(), [])
+    check("not in it yet", bot.groups, {})
 
-    bot.join(0x0007)
+    grp = vigil.group_create(name="crew", members=[0x07])
     pump([bot, vigil], rounds=10)
 
-    check("sees the member", [p.id for p in bot.members()], [0x02])
-    check("is seen", [p.id for p in vigil.members()], [0x07])
-    ok("no one-to-one tunnel for it", bot.peer(0x02).signal_tunnel is None)
+    known = bot.group(vigil.spi, grp.id)
 
-    vigil.send_group("what about you @pi.")
+    check("bot knows the group", sorted(known.members), [0x02, 0x07])
+    check("the roster rides the chat domain",
+        bot.peer(vigil.spi).tunnel.ctx.flock_src, int(FLOCK, 16) | 0x0b)
+
+    vigil.send(grp, "what about you @pi.")
     pump([bot, vigil], rounds=4)
 
     question = bot.got[-1]
 
-    check("in the group", question.group, 0x0007)
+    check("in the group", question.group, known)
     ok("a dot ends a mention", question.mentions_me)
 
-    bot.reply_group("I am here", question)
+    bot.reply(known, "I am here", question)
     pump([bot, vigil], rounds=4)
 
     check("answered", vigil.got[-1].text, "I am here")
@@ -1045,18 +1082,22 @@ def test_group_bot():
 
     pump([bot, vigil], rounds=90)
 
-    ok("still online", vigil.tunnel_online(0x07))
-    check("still a member", [p.id for p in vigil.members()], [0x07])
+    ok("idle closes the tunnel", not vigil.tunnel_online(0x07))
+    check("still a member", sorted(known.members), [0x02, 0x07])
 
     boom("group reply too long", lambda:
-        bot.reply_group("x" * pygospel.MESSAGE_MAX, question))
-    bot.send_group("x" * pygospel.MESSAGE_MAX)
+        bot.reply(known, "x" * pygospel.MESSAGE_MAX, question))
+    bot.send(known, "x" * pygospel.GROUP_MAX)
+    boom("one byte more than a group message", lambda:
+        bot.send(known, "x" * (pygospel.GROUP_MAX + 1)))
     pump([bot, vigil], rounds=2)
 
-    bot.leave()
+    bot.group_leave(known)
     pump([bot, vigil], rounds=20)
 
-    check("gone from the group", vigil.members(), [])
+    check("gone from the group", sorted(grp.members), [0x02])
+    check("the bot froze its copy", bot.group(vigil.spi, grp.id).state,
+        "left")
 
     bot.close()
     vigil.close()
@@ -1076,7 +1117,7 @@ def test_addresses_in_network_order():
     fresh()
 
     chat = pygospel.GospelChat(config(0x01), p2p=True, signal_all=True)
-    tunnel = pygospel._Tunnel(chat, chat.peer(0x02), pygospel.SIGNAL_GROUP)
+    tunnel = pygospel._Tunnel(chat, chat.peer(0x02))
 
     ip = struct.unpack("=I", bytes((198, 51, 100, 7)))[0]
     port = struct.unpack("=H", struct.pack("!H", 5000))[0]
@@ -1102,9 +1143,9 @@ def test_peer_stops():
     net = fresh()
 
     one = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0, signal_all=True)
+        signal_all=True)
     two = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
-        group=0, signal_all=True)
+        signal_all=True)
 
     pump([one, two])
 
@@ -1116,7 +1157,7 @@ def test_peer_stops():
     pump([one], rounds=pygospel.RX_TIMEOUT // 1000 + 4, ms=1000)
 
     ok("down", not one.tunnel_online(0x02))
-    check("tunnel gone", one.peer(0x02).signal_tunnel, None)
+    check("tunnel gone", one.peer(0x02).tunnel, None)
 
     one.close()
 
@@ -1126,7 +1167,7 @@ def test_peer_stops():
 #
 
 def test_group():
-    net = fresh()
+    fresh()
 
     class Member(pygospel.GospelChat):
         def __init__(self, *args, **kwargs):
@@ -1140,42 +1181,52 @@ def test_group():
         def on_group_delivered(self, ref, group, acked, pending):
             self.done.append((ref, group, acked, pending))
 
-    a = Member(config(0x01), nickname="alice", p2p=False, group=0x0007)
-    b = Member(config(0x02), nickname="bob", p2p=False, group=0x0007)
-    c = Member(config(0x03), nickname="carol", p2p=False, group=0x0007)
+    a = Member(config(0x01), nickname="alice", p2p=False, signal_all=True)
+    b = Member(config(0x02), nickname="bob", p2p=False, signal_all=True)
+    c = Member(config(0x03), nickname="carol", p2p=False, signal_all=True)
 
     pump([a, b, c], rounds=8)
 
-    check("a sees members", sorted(p.id for p in a.members()), [2, 3])
-    check("b sees members", sorted(p.id for p in b.members()), [1, 3])
-    ok("group tunnels", a.peer(0x02).group_tunnel is not None)
-    ok("own id excluded", a.peer(0x01).member is False)
+    grp = a.group_create(name="crew", members=[0x02, 0x03])
 
-    msg = a.send_group("hello all")
+    check("a sees members", sorted(grp.members), [0x01, 0x02, 0x03])
+    ok("own id included", grp.owned)
 
-    check("group tag", msg.group, 0x0007)
+    pump([a, b, c], rounds=8)
+
+    bc = b.group(a.spi, grp.id)
+    cc = c.group(a.spi, grp.id)
+
+    check("b sees the roster", sorted(bc.members), [0x01, 0x02, 0x03])
+    check("c sees the roster", sorted(cc.members), [0x01, 0x02, 0x03])
+    check("roster is one", bc.serial, 1)
+
+    msg = a.send(grp, "hello all")
+
+    check("group tag", msg.group, grp)
     check("author is us", msg.author, 0x01)
 
     pump([a, b, c], rounds=6)
 
     check("bob got it", len(b.got), 1)
     check("carol got it", len(c.got), 1)
-    check("bob sees group", b.got[0].group, 0x0007)
+    check("bob sees group", b.got[0].group, bc)
     check("bob sees author", b.got[0].author, 0x01)
     check("bob sees speaker", b.got[0].peer, 0x01)
 
     ok("alice told done", len(a.done) >= 1)
     check("nothing pending", a.done[-1][3], 0)
     check("both acked", a.done[-1][2], 2)
-    ok("no outbox for groups", a.peer(0x02).outbox == [])
+    ok("copies went away", a.peer(0x02).outbox == [])
 
     # Carol leaves, a message now only reaches Bob.
-    c.leave()
+    c.group_leave(cc)
     pump([a, b, c], rounds=8)
 
-    check("carol out", len(a.members()), 1)
+    check("carol out", sorted(grp.members), [0x01, 0x02])
+    check("carol froze", c.group(a.spi, grp.id).state, "left")
 
-    a.send_group("only bob")
+    a.send(grp, "only bob")
     pump([a, b, c], rounds=6)
 
     check("bob has two", len(b.got), 2)
@@ -1187,70 +1238,414 @@ def test_group():
 
 
 def test_group_offline_member():
-    net = fresh()
+    fresh()
 
     class Quiet(pygospel.GospelChat):
         def __init__(self, *args, **kwargs):
             self.got = []
+            self.done = []
             super().__init__(*args, **kwargs)
 
         def on_message(self, msg):
             self.got.append(msg)
 
-    a = Quiet(config(0x01), nickname="alice", p2p=False, group=0x0007,
-        signal_all=True)
-    b = Quiet(config(0x02), nickname="bob", p2p=False, group=0x0007,
-        signal_all=True)
-    c = Quiet(config(0x03), nickname="carol", p2p=False, group=0x0007,
-        signal_all=True)
+        def on_group_delivered(self, ref, group, acked, pending):
+            self.done.append((ref, group, acked, pending))
+
+    a = Quiet(config(0x01), nickname="alice", p2p=False, signal_all=True)
+    b = Quiet(config(0x02), nickname="bob", p2p=False, signal_all=True)
+    c = Quiet(config(0x03), nickname="carol", p2p=False, signal_all=True)
 
     pump([a, b, c], rounds=8)
 
-    c.close()
+    grp = a.group_create(name="crew", members=[0x02, 0x03])
+    pump([a, b, c], rounds=8)
 
-    # The liturgy still lists carol, but her tunnel is not alive, so the
-    # message goes to bob only and the tally closes out.
+    c.close()
     pump([a, b], rounds=8)
-    msg = a.send_group("bob alone")
+
+    # Carol is away, so her copy waits on her outbox and the tally keeps
+    # one pending; Bob gets it right away.
+    msg = a.send(grp, "bob alone")
     pump([a, b], rounds=6)
 
     check("delivered to bob", len(b.got), 1)
-    ok("tally closed", len(a.tallies) == 0)
+    check("one acked, one owed", a.done[-1][2:], (1, 1))
+
+    ok("held for carol", len(a.peer(0x03).outbox) >= 1)
 
     a.close()
     b.close()
 
 
-def test_group_join_leave():
-    net = fresh()
+def test_group_roster_hooks():
+    fresh()
 
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0)
-    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False, group=0)
+    class Teller(pygospel.GospelChat):
+        def __init__(self, *args, **kwargs):
+            self.events = []
+            super().__init__(*args, **kwargs)
 
-    pump([a, b])
+        def on_group_state(self, group):
+            self.events.append(("state", self.spi, group.state))
 
-    check("no group", a.group, 0)
+        def on_roster(self, group):
+            self.events.append(("roster", self.spi, group.serial))
 
-    a.join(0x0007)
-    b.join(0x0007)
-    pump([a, b], rounds=8)
+        def on_member_join(self, group, peer):
+            self.events.append(("join", self.spi, peer.id))
 
-    check("in group", a.group, 0x0007)
-    check("bob is member", len(a.members()), 1)
+        def on_member_leave(self, group, peer):
+            self.events.append(("leave", self.spi, peer.id))
 
-    a.join(0x0008)
-    pump([a, b], rounds=8)
+        def on_name_change(self, group, name):
+            self.events.append(("name", self.spi, name))
 
-    check("switched", a.group, 0x0008)
-    check("bob left behind", len(a.members()), 0)
+    a = Teller(config(0x01), nickname="alice", p2p=False, signal_all=True)
+    b = Teller(config(0x02), nickname="bob", p2p=False, signal_all=True)
+    c = Teller(config(0x03), nickname="carol", p2p=False, signal_all=True)
 
-    a.leave()
-    pump([a, b])
+    pump([a, b, c], rounds=8)
 
-    check("left", a.group, 0)
+    check("no group", a.groups, {})
+
+    grp = a.group_create(name="crew", members=[0x02])
+    pump([a, b, c], rounds=8)
+
+    ok("bob heard of it", ("state", 0x02, "open") in b.events)
+    ok("bob got the roster", ("roster", 0x02, 1) in b.events)
+    ok("alice told of the join", ("join", 0x01, 0x02) in a.events)
+
+    a.group_edit(grp, add=[0x03])
+    pump([a, b, c], rounds=8)
+
+    ok("bob sees carol join", ("join", 0x02, 0x03) in b.events)
+    ok("carol heard of it", ("state", 0x03, "open") in c.events)
+
+    a.group_edit(grp, name="crew of three")
+    pump([a, b, c], rounds=8)
+
+    ok("bob hears the rename", ("name", 0x02, "crew of three") in b.events)
+    check("the name stuck", b.group(a.spi, grp.id).name, "crew of three")
+
+    a.group_edit(grp, remove=[0x03])
+    pump([a, b, c], rounds=8)
+
+    ok("alice sees carol gone", ("leave", 0x01, 0x03) in a.events)
+    check("carol is removed", c.group(a.spi, grp.id).state, "removed")
+
+    a.group_edit(grp, end=True)
+    pump([a, b, c], rounds=8)
+
+    check("ended for the owner", grp.state, "ended")
+    check("ended for bob", b.group(a.spi, grp.id).state, "ended")
+
+    boom("nothing to send in", lambda: b.send(b.group(a.spi, grp.id), "x"))
 
     a.close()
     b.close()
+    c.close()
+
+
+def test_topics_one_to_one():
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+
+    seen = []
+
+    b.on_topic_create = lambda t: seen.append(("create", t.peer, t.name))
+    b.on_topic_delete = lambda t: seen.append(("delete", t.id))
+    b.on_message = lambda m: seen.append(("message", m.text, m.where))
+
+    pump([a, b], rounds=6)
+
+    topic = a.topic_create(0x02, "weekend plans", color=0x102030)
+    pump([a, b], rounds=6)
+
+    check("bob got the topic", seen[0], ("create", 0x01, "weekend plans"))
+    ok("same id", b.peer(0x01).topics[topic.id].id == topic.id)
+
+    a.send(topic, "saturday?")
+    pump([a, b], rounds=6)
+
+    check("the text landed in it", seen[1][0], "message")
+    check("labeled where", seen[1][2],
+        b.peer(0x01).topics[topic.id].where)
+
+    a.topic_delete(topic)
+    pump([a, b], rounds=6)
+
+    check("the topic is gone", seen[2][0], "delete")
+    ok("bob kept nothing", topic.id not in b.peer(0x01).topics)
+
+    a.close()
+    b.close()
+
+
+def test_topics_in_a_group():
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+    c = pygospel.GospelChat(config(0x03), nickname="carol", p2p=False,
+        signal_all=True)
+
+    heard = []
+
+    b.on_topic_create = lambda t: heard.append(("create", t.group.where))
+    c.on_message = lambda m: heard.append(("text", m.text, m.where))
+
+    pump([a, b, c], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02, 0x03])
+    pump([a, b, c], rounds=6)
+
+    boom("only the owner, for bob", lambda:
+        b.topic_create(b.group(a.spi, grp.id), "nope"))
+
+    topic = a.topic_create(grp, "logistics")
+    pump([a, b, c], rounds=6)
+
+    check("members heard it", heard[0], ("create", grp.where))
+    ok("the topic is under the group",
+        b.group(a.spi, grp.id).topics[topic.id].name == "logistics")
+
+    a.send(grp, "pivot table", topic=topic)
+    pump([a, b, c], rounds=6)
+
+    got = [e for e in heard if e[0] == "text"]
+    check("in the group topic", got[0][1:], ("pivot table", topic.where))
+    check("under the topic object", got[0][2], topic.where)
+
+    a.topic_delete(topic)
+    pump([a, b, c], rounds=6)
+
+    ok("gone for bob", topic.id not in
+        b.group(a.spi, grp.id).topics)
+
+    a.close()
+    b.close()
+    c.close()
+
+
+def test_group_frame_on_the_wire():
+    """A group send is one group frame per member, old peers get texts."""
+
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+
+    pump([a, b], rounds=8)
+
+    grp = a.group_create(name="crew", members=[0x02])
+    pump([a, b], rounds=8)
+
+    seen = []
+    tunnel = a.peer(0x02).tunnel
+    send_frame = tunnel.send_frame
+
+    def spy(buf):
+        if len(buf) == pygospel.FRAME_SIZE:
+            _, length, ftype, payload = pygospel.frame_unpack(buf)
+            seen.append((ftype, length, payload))
+        return send_frame(buf)
+
+    tunnel.send_frame = spy
+
+    a.send(grp, "crew talk")
+    pump([a, b], rounds=8)
+
+    frames = [(n, p) for t, n, p in seen if t == pygospel.TYPE_GROUP]
+
+    ok("bob rode a group frame", len(frames) >= 1)
+
+    size, body = frames[-1]
+    owner, gid, serial, itype = pygospel.GROUP_HEAD.unpack_from(body, 0)
+
+    check("the frame length", size,
+        pygospel.GROUP_HEAD.size + len(b"crew talk"))
+    check("owned by us", owner, 0x01)
+    check("the group id", gid, grp.id)
+    check("the roster serial", serial, 1)
+    check("carrying a text", itype, pygospel.TYPE_TEXT)
+    check("the text itself", body[pygospel.GROUP_HEAD.size:size],
+        b"crew talk")
+
+    ok("bob has the roster too", b.group(0x01, grp.id).state == "open")
+
+    a.close()
+    b.close()
+
+
+def test_peers_without_the_bits_get_less():
+    """A peer without TOPIC gets plain texts, and without GROUP nothing."""
+
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    d = pygospel.GospelChat(config(0x04), nickname="dave", p2p=False,
+        signal_all=True, features=0)
+
+    got = []
+
+    d.on_message = lambda m: got.append(m.text)
+    d.on_topic_create = lambda t: got.append("topic")
+
+    pump([a, d], rounds=8)
+
+    topic = a.topic_create(0x04, "quiet plans")
+    a.send(topic, "plain after all")
+
+    seen = []
+    tunnel = a.peer(0x04).tunnel
+    send_frame = tunnel.send_frame
+
+    def spy(buf):
+        _, _, ftype, _ = pygospel.frame_unpack(buf)
+        seen.append(ftype)
+        return send_frame(buf)
+
+    tunnel.send_frame = spy
+    pump([a, d], rounds=8)
+
+    check("no topic frames", pygospel.TYPE_TOPIC not in seen, True)
+    check("no topic text", pygospel.TYPE_TOPIC_TEXT not in seen, True)
+    check("the text arrived plain", got, ["plain after all"])
+    check("no topic event", [g for g in got if g == "topic"], [])
+
+    grp = a.group_create(name="crew", members=[0x04])
+    seen.clear()
+    a.send(grp, "for the crew")
+    pump([a, d], rounds=8)
+
+    check("no group frame for dave", pygospel.TYPE_GROUP not in seen, True)
+
+    a.close()
+    d.close()
+
+
+def test_group_message_holds_until_the_roster():
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+
+    got, states = [], []
+
+    b.on_message = got.append
+    b.on_group_state = lambda g: states.append(g.state)
+
+    pump([a, b], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02])
+
+    # A message for a roster we do not have yet is held and not acked,
+    # a later roster settles it.
+    body = pygospel.GROUP_HEAD.pack(0x01, grp.id, 1, pygospel.TYPE_TEXT) + \
+        b"early bird"
+    b.peer(0x01).tunnel.on_frame(
+        pygospel.frame_pack(99, pygospel.TYPE_GROUP, body))
+
+    ok("nothing delivered", got == [])
+
+    pump([a, b], rounds=8)
+
+    check("the roster took it in", b.group(0x01, grp.id).serial, 1)
+    check("the held message arrived", [m.text for m in got],
+        ["early bird"])
+    check("bob heard the state", states, ["open"])
+
+    a.close()
+    b.close()
+
+
+def test_roster_cache_round_trip():
+    home = fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+
+    pump([a, b], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02])
+    a.topic_create(grp, "logistics", color=0x010203)
+    pump([a, b], rounds=8)
+
+    cache = b.roster_cache
+
+    b.close()
+
+    # A restart with nothing but the cache file knows its group and its
+    # topic, and answers frames against the stored serial.
+    b2 = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True, roster_cache=cache)
+
+    known = b2.group(0x01, grp.id)
+
+    ok("the group is back", known is not None)
+    check("with its roster", known.serial, grp.serial)
+    check("and its topic",
+        [t.name for t in known.topics.values()], ["logistics"])
+
+    b2.close()
+    a.close()
+
+
+def test_group_typing_reaches_the_right_people():
+    fresh()
+
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
+        signal_all=True)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
+        signal_all=True)
+    d = pygospel.GospelChat(config(0x04), nickname="dave", p2p=False,
+        signal_all=True)
+
+    saw = []
+
+    class Watch(pygospel.GospelChat):
+        def on_typing(self, peer, on, where):
+            if where is not None:
+                saw.append((self.spi, on, where.where))
+
+    c = Watch(config(0x03), nickname="carol", p2p=False, signal_all=True)
+
+    pump([a, b, c, d], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02, 0x03])
+    pump([a, b, c, d], rounds=6)
+
+    b.typing(True, b.group(0x01, grp.id))
+    pump([a, b, c, d], rounds=4)
+
+    ok("carol saw it in the group",
+        (0x03, True, grp.where) in saw)
+    ok("alice saw it", a.peer(0x02).typing)
+    ok("dave stayed out of it", not d.peer(0x02).typing)
+
+    b.typing(False, b.group(0x01, grp.id))
+    pump([a, b, c, d], rounds=4)
+
+    ok("alice saw it stop", not a.peer(0x02).typing)
+
+    a.close()
+    b.close()
+    c.close()
+    d.close()
 
 
 #
@@ -1259,7 +1654,7 @@ def test_group_join_leave():
 
 def test_limits():
     net = fresh()
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0)
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False)
 
     check("max message", len(pygospel.GospelChat._check_text("x" * 512)), 512)
     long = pygospel.GospelChat._check_text
@@ -1270,12 +1665,12 @@ def test_limits():
     ok("peer 0", raises(pygospel.GospelError, a.send, 0, "hi"))
     ok("peer 255", raises(pygospel.GospelError, a.send, 255, "hi"))
 
-    # Addressing ourselves is allowed, there is just no one to deliver it.
-    a.send(0x01, "to myself")
+    # Addressing ourselves is what Vigil drops on the floor, we do the same.
+    msg = a.send(0x01, "to myself")
 
-    ok("held for ourselves", len(a.peer(0x01).outbox) == 1)
+    ok("nothing held for ourselves", a.peer(0x01).outbox == [])
     pump([a], rounds=4)
-    ok("never delivered", a.peer(0x01).signal_tunnel is None)
+    check("not delivered", msg.delivered, False)
 
     check("nick ok", pygospel.GospelChat._check_nick("alice"), "alice")
     check("nick too short", pygospel.GospelChat._check_nick("a"), "")
@@ -1283,11 +1678,10 @@ def test_limits():
     check("nick symbols", pygospel.GospelChat._check_nick("al!ce"), "")
     check("nick none", pygospel.GospelChat._check_nick(None), "")
 
-    b = pygospel.GospelChat(config(0x02), nickname="bad nick!", p2p=False,
-        group=0)
+    b = pygospel.GospelChat(config(0x02), nickname="bad nick!", p2p=False,)
 
     check("chat drops bad nick", b.nickname, "")
-    hb = b.peer(0x01).signal_tunnel
+    hb = b.peer(0x01).tunnel
     ok("nick is empty on wire", b.nickname == "")
 
     a.close()
@@ -1296,7 +1690,7 @@ def test_limits():
 
 def test_send_no_peer():
     net = fresh()
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0)
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False)
 
     # No peer around: the message is simply held.
     msg = a.send(0x02, "to nobody")
@@ -1318,8 +1712,8 @@ def test_send_no_peer():
 
 def test_status_and_repr():
     net = fresh()
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0)
-    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False, group=0)
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False)
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False)
 
     pump([a, b], rounds=6)
 
@@ -1346,23 +1740,22 @@ def test_status_and_repr():
 
 def test_contexts_released():
     net = fresh()
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0)
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False)
 
     pump([a])
 
     check("signaling only", len(net.contexts), 1)
 
-    a.join(0x0007)
-    pump([a])
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False)
+    pump([a, b])
 
-    check("two liturgies", len(net.contexts), 2)
+    a.group_create(name="crew", members=[0x02])
+    pump([a, b], rounds=6)
 
-    a.leave()
-    pump([a])
-
-    check("one again", len(net.contexts), 2 - 1)
+    ok("a tunnel for the member", len(net.contexts) > 2)
 
     a.close()
+    b.close()
 
     check("all gone", len(net.contexts), 0)
     check("no sockets", len(net.sockets), 0)
@@ -1372,14 +1765,14 @@ def test_features_are_ours():
     """We must never announce a feature we cannot back up."""
 
     net = fresh()
-    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False, group=0,
+    a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False, group=0,
+    b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
         signal_all=True)
 
     pump([a, b], rounds=8)
 
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     ok("a tunnel is up", tunnel is not None)
     check("nothing announced", tunnel.features & ~pygospel.FEATURES, 0)
@@ -1392,26 +1785,28 @@ def test_features_are_ours():
 
 
 def test_domains():
-    """One-to-one and group tunnels of the same pair must be apart."""
+    """A group rides the one-to-one tunnel, nothing keys of its own."""
 
     net = fresh()
     a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0x0007, signal_all=True)
+        signal_all=True)
     b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
-        group=0x0007, signal_all=True)
+        signal_all=True)
 
     pump([a, b], rounds=8)
 
-    direct = a.peer(0x02).signal_tunnel
-    group = a.peer(0x02).group_tunnel
+    grp = a.group_create(name="crew", members=[0x02])
+    pump([a, b], rounds=8)
 
-    ok("both exist", direct is not None and group is not None)
-    check("same tunnel id", direct.ctx.tunnel, group.ctx.tunnel)
-    ok("different flock", direct.ctx.flock_src != group.ctx.flock_src)
-    check("direct domain", direct.ctx.flock_src & 0xff, pygospel.FLOCK_DOMAIN)
-    check("group domain", group.ctx.flock_src & 0xff, pygospel.GROUP_DOMAIN)
+    direct = a.peer(0x02).tunnel
+
+    ok("the tunnel exists", direct is not None)
+    check("chat domain", direct.ctx.flock_src & 0xff, pygospel.FLOCK_DOMAIN)
+    check("signaling domain", a.signaling.ctx.flock_src & 0xff,
+        pygospel.GROUP_DOMAIN)
     check("tunnel number", direct.ctx.tunnel, 0x0102)
-    check("other side", b.peer(0x01).signal_tunnel.ctx.tunnel, 0x0201)
+    check("other side", b.peer(0x01).tunnel.ctx.tunnel, 0x0201)
+    ok("the group came through it", b.group(a.spi, grp.id) is not None)
 
     a.close()
     b.close()
@@ -1420,7 +1815,7 @@ def test_domains():
 def test_mentions():
     net = fresh()
     a = pygospel.GospelChat(config(0x01, instance="alice"), nickname="alice",
-        p2p=False, group=0)
+        p2p=False)
 
     ok("by nick", a.peer(0x02) is not None and
         pygospel._mentions("hey @alice", a._mention_names()))
@@ -1442,16 +1837,16 @@ def test_resend():
         def on_message(self, msg):
             self.got.append(msg)
 
-    a = Once(config(0x01), nickname="alice", p2p=False, group=0,
+    a = Once(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    b = Once(config(0x02), nickname="bob", p2p=False, group=0,
+    b = Once(config(0x02), nickname="bob", p2p=False,
         signal_all=True)
 
     pump([a, b])
 
     # Bob stops answering without anyone noticing, then comes back.
     b.offline = True
-    tunnel_b = b.peer(0x01).signal_tunnel
+    tunnel_b = b.peer(0x01).tunnel
     original = tunnel_b.ctx.purgatory_input
 
     def drop(data, shroud):
@@ -1496,9 +1891,9 @@ def test_store_wait():
         def on_delivered(self, ref, msg):
             self.delivered.append(msg)
 
-    a = Vault(config(0x01), nickname="alice", p2p=False, group=0,
+    a = Vault(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    b = Vault(config(0x02), nickname="bob", p2p=False, group=0,
+    b = Vault(config(0x02), nickname="bob", p2p=False,
         signal_all=True, auto_ack=False)
 
     pump([a, b], rounds=8)
@@ -1508,11 +1903,11 @@ def test_store_wait():
 
     check("handed over once", len(b.got), 1)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     held = a.peer(0x02).outbox[0]
     frame = pygospel.frame_pack(held.msgid, pygospel.TYPE_TEXT,
         held.text.encode(), len(held.text.encode()))
-    peer = b.peer(0x01).signal_tunnel
+    peer = b.peer(0x01).tunnel
 
     # The same frame again, straight away: nothing new happens.
     b._heaven(peer.ctx, frame, 0, peer)
@@ -1562,15 +1957,15 @@ def test_normalized_text():
         def on_message(self, msg):
             self.got.append(msg)
 
-    a = Counter(config(0x01), nickname="alice", p2p=False, group=0,
+    a = Counter(config(0x01), nickname="alice", p2p=False,
         signal_all=True)
-    b = Counter(config(0x02), nickname="bob", p2p=False, group=0,
+    b = Counter(config(0x02), nickname="bob", p2p=False,
         signal_all=True)
 
     pump([a, b], rounds=8)
 
-    peer = b.peer(0x01).signal_tunnel
-    msgid = a.peer(0x02).signal_tunnel.next_msgid
+    peer = b.peer(0x01).tunnel
+    msgid = a.peer(0x02).tunnel.next_msgid
 
     a.send(0x02, "a\x07b")
     pump([a, b], rounds=4)
@@ -1627,9 +2022,9 @@ def test_signed_name():
     net = fresh()
     one, two = signed_configs()
 
-    a = pygospel.GospelChat(one, nickname="alice", p2p=False, group=0,
+    a = pygospel.GospelChat(one, nickname="alice", p2p=False,
         signal_all=True)
-    b = pygospel.GospelChat(two, nickname="bob", p2p=False, group=0,
+    b = pygospel.GospelChat(two, nickname="bob", p2p=False,
         signal_all=True)
 
     ok("alice knows she is signed", a.named)
@@ -1663,9 +2058,9 @@ def test_signed_name_is_not_a_suggestion():
     net = fresh()
     one, two = signed_configs()
 
-    a = pygospel.GospelChat(one, nickname="alice", p2p=False, group=0,
+    a = pygospel.GospelChat(one, nickname="alice", p2p=False,
         signal_all=True)
-    b = pygospel.GospelChat(two, nickname="bob", p2p=False, group=0,
+    b = pygospel.GospelChat(two, nickname="bob", p2p=False,
         signal_all=True)
 
     pump([a, b], rounds=8)
@@ -1673,7 +2068,7 @@ def test_signed_name_is_not_a_suggestion():
     ok("setup saw the name", a.peer(0x02).name == "device-02")
 
     # What arrives on our tunnel to bob, from him.
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     key = Ed25519PrivateKey.generate()
 
     # Sign device-02's name with the KEK id of device-01, so it is a valid
@@ -1735,9 +2130,9 @@ def test_no_verifier_means_no_names():
     pygospel._Verifier.why = "no ed25519 verifier"
 
     try:
-        a = pygospel.GospelChat(one, nickname="alice", p2p=False, group=0,
+        a = pygospel.GospelChat(one, nickname="alice", p2p=False,
             signal_all=True)
-        b = pygospel.GospelChat(two, nickname="bob", p2p=False, group=0,
+        b = pygospel.GospelChat(two, nickname="bob", p2p=False,
             signal_all=True)
 
         ok("we are not signed", not a.named)
@@ -1770,27 +2165,27 @@ def test_half_a_name():
     sig = key.sign(msg)
 
     only_sig = pygospel.GospelChat(config(0x01, instance="device-01",
-        name_signature=sig.hex()), p2p=False, group=0)
+        name_signature=sig.hex()), p2p=False)
 
     ok("signature alone", not only_sig.named)
     ok("says half", "half" in only_sig.name_status)
     ok("no bit announced", not only_sig.features & pygospel.FEATURE_NAME)
 
     only_key = pygospel.GospelChat(config(0x01, instance="device-01",
-        name_pubkey=pub.hex()), p2p=False, group=0)
+        name_pubkey=pub.hex()), p2p=False)
 
     ok("key alone", not only_key.named)
 
     # A signature over a different instance than the one we send.
     renamed = config(0x01, instance="someone-else", name_pubkey=pub.hex(),
         name_signature=sig.hex())
-    other = pygospel.GospelChat(renamed, p2p=False, group=0)
+    other = pygospel.GospelChat(renamed, p2p=False)
 
     ok("does not verify", not other.named)
     ok("says it did not", "verify" in other.name_status)
 
     # Nothing at all is normal, not an error.
-    plain = pygospel.GospelChat(config(0x01), p2p=False, group=0)
+    plain = pygospel.GospelChat(config(0x01), p2p=False)
 
     check("no name at all", plain.name_status,
         "no signed name in the configuration")
@@ -1801,23 +2196,28 @@ def test_half_a_name():
 
 
 def test_name_in_group():
-    """A group tunnel must resolve names too, on every member tunnel."""
+    """A roster rides the one-to-one tunnel, and so do its names."""
 
     net = fresh()
     one, two = signed_configs()
 
-    a = pygospel.GospelChat(one, nickname="alice", p2p=False, group=0x0007,
+    a = pygospel.GospelChat(one, nickname="alice", p2p=False,
         signal_all=True)
-    b = pygospel.GospelChat(two, nickname="bob", p2p=False, group=0x0007,
+    b = pygospel.GospelChat(two, nickname="bob", p2p=False,
         signal_all=True)
 
+    grp = None
+
+    pump([a, b], rounds=6)
+
+    grp = a.group_create(name="crew", members=[0x02])
     pump([a, b], rounds=12)
 
     ok("in a group together", a.peer(0x02).member)
-    check("named over the group tunnel", a.peer(0x02).name, "device-02")
+    check("named over the tunnel", a.peer(0x02).name, "device-02")
 
-    # And a name we already had must survive dropping out of the group.
-    a.leave()
+    # And a name we already had must survive the group being over.
+    a.group_edit(grp, end=True)
     pump([a, b], rounds=6)
 
     check("name kept", a.peer(0x02).name, "device-02")
@@ -1893,7 +2293,7 @@ def image_pair(**kwargs):
 
     pump([a, b], rounds=8)
 
-    return a, b, Takes(b.peer(0x01).signal_tunnel, **kwargs)
+    return a, b, Takes(b.peer(0x01).tunnel, **kwargs)
 
 
 def test_image_blob():
@@ -1921,7 +2321,7 @@ def test_image_blob():
     check("on_sent once", sent, [(7, "plot.png")])
     check("on_delivered once", delivered, [(7, "plot.png")])
     check("no longer held", a.outbox(0x02), [])
-    check("transfer gone", a.peer(0x02).signal_tunnel.xfer, None)
+    check("transfer gone", a.peer(0x02).tunnel.xfer, None)
     check("no notice either", heard, [])
 
     a.close()
@@ -1948,7 +2348,7 @@ def test_image_stalls_and_starts_over():
     a.send_image(0x02, PNG)
     pump([a, b], rounds=3, ms=100)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     old = tunnel.xfer.next
 
     ok("chunks went out", old > 0)
@@ -1970,7 +2370,7 @@ def test_image_probes_for_the_ack():
     a.send_image(0x02, PNG)
     pump([a, b], rounds=20, ms=50)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
 
     ok("all chunks are there", tunnel.xfer.done)
     ok("not a busy loop anymore", not a._busy())
@@ -2025,7 +2425,7 @@ def test_image_waits_for_the_peer():
         signal_all=True, features=pygospel.FEATURE_DATA)
 
     for _ in range(40):
-        tunnel = b.peer(0x01).signal_tunnel
+        tunnel = b.peer(0x01).tunnel
 
         if tunnel is not None:
             break
@@ -2062,7 +2462,7 @@ def test_image_forget():
     a.send_image(0x02, PNG)
     pump([a, b], rounds=3, ms=50)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
 
     ok("it is on its way", tunnel.xfer is not None)
     a.forget(0x02)
@@ -2079,7 +2479,7 @@ def test_image_restarts_on_a_new_tunnel():
     a.send_image(0x02, PNG)
     pump([a, b], rounds=3, ms=50)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     tunnel.close()
 
     check("still held", len(a.outbox(0x02)), 1)
@@ -2169,7 +2569,7 @@ def test_avatar_on_the_wire():
     check("announced", a.features & pygospel.FEATURE_AVATAR,
         pygospel.FEATURE_AVATAR)
     check("no message held", a.outbox(0x02), [])
-    check("nothing in flight", a.peer(0x02).signal_tunnel.xfer, None)
+    check("nothing in flight", a.peer(0x02).tunnel.xfer, None)
 
     a.close()
     b.close()
@@ -2197,10 +2597,13 @@ def test_avatar_goes_to_a_group():
     fresh()
 
     a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0x0007)
+        signal_all=True)
     b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
-        group=0x0007, take_data=True)
+        signal_all=True, take_data=True)
 
+    pump([a, b], rounds=10)
+
+    a.group_create(name="crew", members=[0x02])
     pump([a, b], rounds=10)
 
     a.set_avatar(PNG)
@@ -2282,7 +2685,7 @@ def test_avatar_waits_for_data():
     a.set_avatar(PNG)
     pump([a, b], rounds=10)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
 
     check("nothing queued", tunnel.avatar, None)
     check("nothing in flight", tunnel.xfer, None)
@@ -2332,10 +2735,10 @@ def avatar_held_pair():
 
     check("it arrived", b.peer(0x01).avatar, PNG)
 
-    b.peer(0x01).signal_tunnel.next_heartbeat = 0
+    b.peer(0x01).tunnel.next_heartbeat = 0
     pump([a, b], rounds=4, ms=50)
 
-    check("a heard", a.peer(0x02).signal_tunnel.avatar_have,
+    check("a heard", a.peer(0x02).tunnel.avatar_have,
         pygospel._avatar_hash(PNG))
 
     return a, b
@@ -2347,7 +2750,7 @@ def test_avatar_not_sent_again_to_a_peer_holding_it():
 
     b.on_avatar = lambda peer: seen.append(peer.avatar)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     tunnel.avatar_serial = 0
     pump([a, b], rounds=20, ms=50)
 
@@ -2378,7 +2781,7 @@ def test_avatar_sent_again_when_peer_says_it_lost_it():
 
     b.on_avatar = lambda peer: seen.append(peer.avatar)
 
-    tunnel = a.peer(0x02).signal_tunnel
+    tunnel = a.peer(0x02).tunnel
     tunnel.on_frame(pygospel.heartbeat_pack(tunnel.remote_uid, "bob", False,
         pygospel.FEATURE_DATA))
     pump([a, b], rounds=20, ms=50)
@@ -2393,7 +2796,7 @@ def test_avatar_taken_away_stops_saying_we_hold_it():
     a, b = avatar_held_pair()
 
     a.set_avatar(None)
-    a.peer(0x02).signal_tunnel.next_heartbeat = 0
+    a.peer(0x02).tunnel.next_heartbeat = 0
     pump([a, b], rounds=4, ms=50)
 
     check("dropped", b.peer(0x01).avatar, None)
@@ -2436,7 +2839,7 @@ def test_image_with_ref_zero_is_sent():
 
 def test_avatar_takes_one_seen_slot():
     a, b = avatar_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     before = tunnel.seen_next
 
     a.set_avatar(PNG)
@@ -2459,7 +2862,7 @@ def test_avatar_repushed_when_peer_restarts():
 
     # Our peer came back up with new ids and nothing of what it had.
     b.peer(0x01).avatar = None
-    btun = b.peer(0x01).signal_tunnel
+    btun = b.peer(0x01).tunnel
     btun.local_uid = os.urandom(8)
     btun.next_heartbeat = 0
 
@@ -2514,7 +2917,7 @@ def test_avatar_is_no_activity():
 
 def test_avatar_too_large_is_dropped():
     a, b = avatar_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     frames = []
     seen = []
     whole = blob(pygospel.DATA_AVATAR, "avatar",
@@ -2541,11 +2944,11 @@ def test_group_image():
     fresh()
 
     a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0x0007)
+        signal_all=True)
     b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
-        group=0x0007, features=pygospel.FEATURE_DATA)
+        signal_all=True, take_data=True)
     c = pygospel.GospelChat(config(0x03), nickname="carol", p2p=False,
-        group=0x0007)
+        signal_all=True)
     told, heard = [], []
 
     a.on_group_delivered = lambda ref, group, acked, pending: \
@@ -2554,15 +2957,21 @@ def test_group_image():
 
     pump([a, b, c], rounds=8)
 
-    takes = Takes(b.peer(0x01).group_tunnel)
-    msg = a.send_group_image(PNG, name="plot.png", ref=3)
+    grp = a.group_create(name="crew", members=[0x02, 0x03])
+    pump([a, b, c], rounds=8)
 
-    check("group", msg.group, 0x0007)
+    takes = Takes(b.peer(0x01).tunnel)
+    msg = a.send_image(grp, PNG, name="plot.png", ref=3)
+
+    check("group", msg.group, grp)
     check("name", msg.name, "plot.png")
 
     pump([a, b, c], rounds=30, ms=100)
 
-    check("the member that takes data", takes.blob[128:], PNG)
+    head = pygospel.DATA_HEAD.pack(pygospel.DATA_IMAGE | pygospel.DATA_GROUP,
+        8, b"plot.png")
+    ok("the parcel carries its group", takes.blob[:len(head)] == head)
+    check("the member that takes data", takes.blob[len(head) + 13:], PNG)
     check("the one that does not", heard, [pygospel.DATA_NOTICE])
     check("tally", told[-1], (3, 2, 0))
 
@@ -2607,7 +3016,7 @@ def test_data_bit():
     a, b, got = data_pair()
 
     ok("announced", b.features & pygospel.FEATURE_DATA)
-    ok("heard", a.peer(0x02).signal_tunnel.features & pygospel.FEATURE_DATA)
+    ok("heard", a.peer(0x02).tunnel.features & pygospel.FEATURE_DATA)
 
     a.close()
     b.close()
@@ -2629,7 +3038,7 @@ def test_data_comes_in():
     check("author", got[0].author, 0x01)
     check("group", got[0].group, None)
     check("the sender knows", delivered, [4])
-    check("no transfer left", b.peer(0x01).signal_tunnel.rxfer, None)
+    check("no transfer left", b.peer(0x01).tunnel.rxfer, None)
     check("none counted", b.rxfers, 0)
     ok("not busy", not b._busy())
 
@@ -2649,7 +3058,7 @@ def test_data_no_bit_no_data():
     b.on_data = got.append
     pump([a, b], rounds=8)
 
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     for one in chunks(9, blob(1, "a.png", PNG)):
         tunnel.on_frame(one)
@@ -2663,7 +3072,7 @@ def test_data_no_bit_no_data():
 
 def test_data_kinds():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     for msgid, kind in ((50, pygospel.DATA_FILE), (51, pygospel.DATA_VOICE)):
         for one in chunks(msgid, blob(kind, "x", b"data")):
@@ -2677,7 +3086,7 @@ def test_data_kinds():
 
 def test_data_dropped_but_acked():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     frames = []
 
     tunnel.send_frame = lambda frame: frames.append(frame)
@@ -2704,7 +3113,7 @@ def test_data_dropped_but_acked():
 
 def test_data_bad_chunks():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     head = pygospel.CHUNK_HEAD
     pad = b"\x00" * 1152
     big = pygospel.WIRE_MAX + 1
@@ -2726,7 +3135,7 @@ def test_data_bad_chunks():
 
 def test_data_new_id_replaces_old():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     old = chunks(70, blob(1, "a", PNG))
     new = chunks(71, blob(1, "b", b"x"))
 
@@ -2743,7 +3152,7 @@ def test_data_new_id_replaces_old():
 
 def test_data_out_of_order_and_dupes():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     parts = chunks(72, blob(1, "a", PNG))
 
     for one in reversed(parts):
@@ -2764,7 +3173,7 @@ def test_data_out_of_order_and_dupes():
 
 def test_data_stalls():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     tunnel.on_frame(chunks(73, blob(1, "a", PNG))[0])
     ok("busy", b._busy())
@@ -2779,7 +3188,7 @@ def test_data_stalls():
 
 def test_data_limit_on_transfers():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     b.rxfers = pygospel.RXFERS_MAX
     tunnel.on_frame(chunks(74, blob(1, "a", PNG))[0])
@@ -2792,7 +3201,7 @@ def test_data_limit_on_transfers():
 
 def test_data_closed_tunnel_counts_down():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
 
     tunnel.on_frame(chunks(75, blob(1, "a", PNG))[0])
     check("one going", b.rxfers, 1)
@@ -2805,7 +3214,7 @@ def test_data_closed_tunnel_counts_down():
 
 def test_data_no_auto_ack():
     a, b, got = data_pair(auto_ack=False)
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     parts = chunks(76, blob(1, "a", PNG))
     frames = []
 
@@ -2839,7 +3248,7 @@ def test_data_no_auto_ack():
 
 def test_data_never_acked_comes_again():
     a, b, got = data_pair(auto_ack=False)
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     parts = chunks(77, blob(1, "a", PNG))
 
     for one in parts:
@@ -2858,7 +3267,7 @@ def test_data_never_acked_comes_again():
 
 def test_data_ack_bits():
     a, b, got = data_pair()
-    tunnel = b.peer(0x01).signal_tunnel
+    tunnel = b.peer(0x01).tunnel
     parts = chunks(78, blob(1, "a", b"x" * 1152 * 20))
     frames = []
 
@@ -2887,21 +3296,37 @@ def test_group_data():
     fresh()
 
     a = pygospel.GospelChat(config(0x01), nickname="alice", p2p=False,
-        group=0x0007)
+        signal_all=True)
     b = pygospel.GospelChat(config(0x02), nickname="bob", p2p=False,
-        group=0x0007, take_data=True)
+        signal_all=True, take_data=True)
     got = []
 
     b.on_data = got.append
     pump([a, b], rounds=8)
 
-    tunnel = b.peer(0x01).group_tunnel
+    grp = a.group_create(name="crew", members=[0x02])
+    pump([a, b], rounds=10)
 
-    for one in chunks(80, blob(pygospel.DATA_VOICE, "v", b"data")):
+    tunnel = b.peer(0x01).tunnel
+    tag = struct.pack("!BQI", a.spi, grp.id, 1) + b"data"
+
+    for one in chunks(80, blob(pygospel.DATA_VOICE | pygospel.DATA_GROUP,
+        "v", tag)):
         tunnel.on_frame(one)
 
-    check("the group", got[0].group, 0x0007)
-    check("where", got[0].where, "01@0007")
+    check("the group", got[0].group, b.group(a.spi, grp.id))
+    check("where", got[0].where, got[0].group.where)
+    check("the data", got[0].data, b"data")
+
+    # Data in a group we have no roster for is held, not stored.
+    got.clear()
+    tag = struct.pack("!BQI", 0x09, 0xdeadbeefcafe, 1) + b"data"
+
+    for one in chunks(81, blob(pygospel.DATA_VOICE | pygospel.DATA_GROUP,
+        "v", tag)):
+        b.peer(0x01).tunnel.on_frame(one)
+
+    ok("held, so nothing arrived", got == [])
 
     a.close()
     b.close()
@@ -3314,8 +3739,8 @@ def test_call_does_not_disturb_chats():
 
     check("chat still works", got, ["still here"])
     ok("a chat tunnel of its own",
-        alice.peer(2).signal_tunnel is not None and
-        alice.peer(2).signal_tunnel.ctx.flock_src != ours.ctx.flock_src)
+        alice.peer(2).tunnel is not None and
+        alice.peer(2).tunnel.ctx.flock_src != ours.ctx.flock_src)
 
 
 def test_call_lists_who_is_online():

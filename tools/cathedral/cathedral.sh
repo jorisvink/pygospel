@@ -228,7 +228,7 @@ e2e() {
 	fi
 
 	up
-	$PYTHON $TOPDIR/e2e.py --seconds ${SECONDS:-60} --group 0007 \
+	$PYTHON $TOPDIR/e2e.py --seconds ${SECONDS:-60} --group crew \
 	    $CLIENTS/gospel-01.conf $CLIENTS/gospel-02.conf \
 	    $CLIENTS/gospel-03.conf
 	ret=$?

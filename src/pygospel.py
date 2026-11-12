@@ -3,10 +3,16 @@ Gospel chats, driven by the libkyrka python module.
 
 Gospel is the protocol Vigil uses for calls and messages over sanctum
 tunnels. This module sends and receives text messages, sends images and with
-take_data receives images, files and voice messages, in one-to-one chats and
-in group chats. It also makes and with take_calls takes voice calls, the only
-part that needs anything extra, opuslib. It is compatible with Vigil and with
-confession, and it claims no other ability.
+take_data receives images, files and voice messages, in one-to-one chats, in
+topics and in group chats. It also makes and with take_calls takes voice
+calls, the only part that needs anything extra, opuslib. It is compatible
+with Vigil, and it claims no other ability.
+
+A group is owned by whoever created it and is known by its owner and a
+random 64-bit id. The owner sends a roster to every member, everything in a
+group rides the one-to-one tunnels as a group frame. Group chat needs the
+rosters from restart to restart, so they are kept in a small JSON file, see
+roster_cache.
 
 The fastest way in:
 
@@ -14,7 +20,7 @@ The fastest way in:
 
     class Chats(pygospel.GospelChat):
         def on_message(self, msg):
-            print("%02x: %s" % (msg.peer, msg.text))
+            print("%s: %s" % (msg.where, msg.text))
 
     chat = Chats(config="gospel.conf", nickname="alice")
     chat.send(0x02, "blessed sanctum")
@@ -24,24 +30,33 @@ Hooks can be plain functions instead of subclass methods:
 
     chat = pygospel.GospelChat(config="gospel.conf", nickname="alice")
     chat.on_message = lambda msg: print(msg.text)
-    chat.join(0x0001)
     chat.run()
+
+One send() reaches all three kinds of chat:
+
+    chat.send(0x02, "hello you")             # one-to-one
+    chat.send(group, "hello all")            # every member of a group
+    chat.send(topic, "hello here")           # a topic, in a group or not
 
 A chat needs a gospel configuration: a KEK, a cathedral secret, a COSK, a
 flock and a device id (the `spi`, 01 to fe). All of it is read from a Vigil
 configuration file, so a `mode gospel` config written for Vigil or Covenant
 works as-is.
 
-Nothing here opens a network interface or stores anything. A received
-message is handed to the application and acknowledged as soon as it
-arrives, unless auto_ack is off, in which case the application calls ack()
-on the Message once it has kept it.
+Nothing here opens a network interface. A received message is handed to the
+application and acknowledged as soon as it arrives, unless auto_ack is off,
+in which case the application calls ack() on the Message once it has kept
+it. Rosters, leaves and topic changes are applied and acknowledged by the
+library itself, whatever auto_ack says. The one thing written to disk is
+the roster cache: the groups we know, their members and their topics, which
+a member cannot ask for again.
 """
 
 import os
 import re
 import stat
 import sys
+import json
 import time
 import socket
 import struct
@@ -82,8 +97,8 @@ except ImportError:
     raise KyrkaMissing()
 
 __all__ = [
-    "Call", "GospelChat", "GospelConfig", "GospelError", "KyrkaMissing",
-    "Message", "Peer", "Quote",
+    "Call", "Group", "GospelChat", "GospelConfig", "GospelError",
+    "KyrkaMissing", "Message", "Peer", "Quote", "Topic",
     "frame_pack", "frame_unpack", "heartbeat_pack", "heartbeat_unpack",
     "voice_pack", "voice_unpack",
 ]
@@ -102,34 +117,68 @@ FRAME_SIZE  = 8 + 2 + 1 + MESSAGE_MAX
 FRAME_ID    = struct.Struct("!QHB")
 
 # What a frame carries. An id of 0 is reserved, an id of all ones is a
-# heartbeat.
-TYPE_TEXT      = 1
-TYPE_ACK       = 2
-TYPE_HEARTBEAT = 3
-TYPE_DATA_ACK  = 4
-TYPE_REPLY     = 5
+# heartbeat. Roster and leave only go inside a group frame.
+TYPE_TEXT       = 1
+TYPE_ACK        = 2
+TYPE_HEARTBEAT  = 3
+TYPE_DATA_ACK   = 4
+TYPE_REPLY      = 5
+TYPE_TOPIC      = 6
+TYPE_TOPIC_TEXT = 7
+TYPE_GROUP      = 8
+TYPE_ROSTER     = 9
+TYPE_LEAVE      = 10
 
-# The features we tell our peers about. The data bit is on with take_data and
-# the name bit follows whether we have a name that verifies, see
-# GospelChat._own_name.
-FEATURE_DATA   = 0x01
-FEATURE_REPLY  = 0x02
-FEATURE_NAME   = 0x04
-FEATURE_AVATAR = 0x08
-FEATURES       = 0x00
+# The features we tell our peers about. DATA follows take_data and the name
+# bit follows whether we have a name that verifies, see GospelChat._own_name,
+# the rest we always have.
+FEATURE_DATA     = 0x01
+FEATURE_REPLY    = 0x02
+FEATURE_NAME     = 0x04
+FEATURE_AVATAR   = 0x08
+FEATURE_TOPIC    = 0x10
+FEATURE_GROUP    = 0x20
+FEATURES         = FEATURE_REPLY | FEATURE_TOPIC | FEATURE_GROUP
 
-NICK_MAX       = 16
-INSTANCE_MAX   = 64
-SIGNATURE_LEN  = 64
-HEARTBEAT_ID   = b"\xff" * 8
-HEARTBEAT_UID  = 8
-HEARTBEAT_BODY = struct.Struct("!16sBB")
-HEARTBEAT_MIN  = HEARTBEAT_UID + HEARTBEAT_BODY.size
-HEARTBEAT_HAVE = struct.Struct("!Q")
+NICK_MAX         = 16
+INSTANCE_MAX     = 64
+SIGNATURE_LEN    = 64
+HEARTBEAT_ID     = b"\xff" * 8
+HEARTBEAT_UID    = 8
+HEARTBEAT_BODY   = struct.Struct("!16sBB")
+HEARTBEAT_MIN    = HEARTBEAT_UID + HEARTBEAT_BODY.size
+HEARTBEAT_HAVE   = struct.Struct("!Q")
+HEARTBEAT_TYPING = struct.Struct("!BQQ")
 
 # A reply carries who wrote the message it answers and that message's hash.
 REPLY_HEAD = struct.Struct("!BQ")
 REPLY_MAX  = MESSAGE_MAX - REPLY_HEAD.size
+
+# A topic of its own carries its random id, a color and a name, an empty
+# name removed it. Its text carries the topic it is in and, like a reply,
+# the message it answers.
+TOPIC_HEAD      = struct.Struct("!QI")
+TOPIC_NAME_MAX  = 32
+TOPIC_TEXT_HEAD = struct.Struct("!QBQ")
+TOPIC_MAX       = MESSAGE_MAX - TOPIC_TEXT_HEAD.size
+
+# A group frame carries the owner and the random id the group is known by,
+# the serial of the roster the sender knows and the type of what it holds.
+# A roster carries its state, a bit per member and the name of the group.
+GROUP_HEAD      = struct.Struct("!BQIB")
+GROUP_MAX       = MESSAGE_MAX - GROUP_HEAD.size
+GROUP_REPLY_MAX = GROUP_MAX - REPLY_HEAD.size
+GROUP_TOPIC_MAX = GROUP_MAX - TOPIC_TEXT_HEAD.size
+GROUP_NAME_MAX  = 32
+ROSTER_HEAD     = struct.Struct("!B")
+ROSTER_BITS     = 32
+GROUP_OPEN      = 0
+GROUP_ENDED     = 1
+
+# What a parcel in a topic or a group sets in its kind, the ids follow the
+# head, the group before the topic.
+DATA_TOPIC = 0x80
+DATA_GROUP = 0x40
 
 # Data goes out as chunks, told apart from a frame by their size. The blob
 # they carve up starts with a head that says what it is and what it is called.
@@ -157,8 +206,9 @@ ACK_CHUNKS    = 16
 DATA_NOTICE = ("I sent you an image, but you are on gospel so you cannot open "
     "it, too bad.")
 
-# Flock domains. One-to-one chats and group chats live in different ones, so
-# the same two devices never share a key between a direct chat and a group.
+# Flock domains. Chats, liturgies and calls live in different ones, so the
+# same two devices never share a key between a chat and a call. Everything
+# in a group rides the one-to-one chat tunnels, there is no key of its own.
 CALL_DOMAIN  = 0x0a
 FLOCK_DOMAIN = 0x0b
 GROUP_DOMAIN = 0x0c
@@ -222,6 +272,14 @@ DATA_STALL             = 20 * 1000
 DATA_WAIT              = 60 * 1000
 ACK_DELAY              = 20
 RTT_START              = 300
+
+# How a group copy asks for attention when its member is away: all the time
+# for five minutes, then one minute out of every ten, twenty, forty, sixty.
+GROUP_RETRY_EAGER  = 5 * 60 * 1000
+GROUP_RETRY_WINDOW = 60 * 1000
+GROUP_RETRY_START  = 5 * 60 * 1000
+GROUP_RETRY_MAX    = 60 * 60 * 1000
+GROUP_GIVEUP       = 3 * 24 * 60 * 60 * 1000
 
 # Chunks per second, and how many we send in one go.
 RATE_START  = 200
@@ -304,6 +362,17 @@ def _avatar_hash(data):
     """The hash of an avatar in a heartbeat, 0 means none."""
 
     return _fnv1a(data) or 1
+
+
+def _cache_path():
+    """The vigil-python state directory, where the caches live."""
+
+    base = os.environ.get("XDG_STATE_HOME")
+
+    if not base:
+        base = os.path.expanduser("~/.local/state")
+
+    return os.path.join(base, "vigil-python")
 
 
 def _quote_hash(data):
@@ -562,7 +631,8 @@ def frame_unpack(buf):
 
 
 def heartbeat_pack(uid, nickname, typing, features=FEATURES,
-    instance=b"", signature=b"", avatar_have=0):
+    instance=b"", signature=b"", avatar_have=0, typing_owner=0,
+    typing_group=0, typing_topic=0):
     """Build a heartbeat frame, which carries no length of its own."""
 
     nick = nickname.encode("utf-8")[:NICK_MAX].ljust(NICK_MAX, b"\x00")
@@ -570,6 +640,7 @@ def heartbeat_pack(uid, nickname, typing, features=FEATURES,
     body += instance.ljust(INSTANCE_MAX, b"\x00")
     body += signature.ljust(SIGNATURE_LEN, b"\x00")
     body += HEARTBEAT_HAVE.pack(avatar_have)
+    body += HEARTBEAT_TYPING.pack(typing_owner, typing_group, typing_topic)
 
     return frame_pack(HEARTBEAT_ID, TYPE_HEARTBEAT, body, 0)
 
@@ -581,6 +652,8 @@ def heartbeat_unpack(payload):
     nick, typing, features = HEARTBEAT_BODY.unpack_from(payload, HEARTBEAT_UID)
     instance = signature = b""
     avatar_have = 0
+    typing_owner = 0
+    typing_group = typing_topic = 0
     off = HEARTBEAT_MIN
 
     if len(payload) >= off + INSTANCE_MAX + SIGNATURE_LEN:
@@ -591,8 +664,14 @@ def heartbeat_unpack(payload):
 
         if len(payload) >= off + HEARTBEAT_HAVE.size:
             avatar_have = HEARTBEAT_HAVE.unpack_from(payload, off)[0]
+            off += HEARTBEAT_HAVE.size
 
-    return uid, nick, bool(typing), features, instance, signature, avatar_have
+        if len(payload) >= off + HEARTBEAT_TYPING.size:
+            typing_owner, typing_group, typing_topic = \
+                HEARTBEAT_TYPING.unpack_from(payload, off)
+
+    return (uid, nick, bool(typing), features, instance, signature,
+        avatar_have, typing_owner, typing_group, typing_topic)
 
 
 class GospelConfig:
@@ -784,7 +863,8 @@ class Message:
     Attributes:
         text        the message, as a str
         peer        the device id it came from or goes to, 01 .. fe
-        group       the group it belongs to, or None for a one-to-one chat
+        group       the Group it belongs to, or None
+        topic       the Topic it is in, or None
         ref         a token of your choosing that identifies the message
                     back to you in on_sent and on_delivered
         id          the wire id, only meaningful on the tunnel it rode
@@ -800,15 +880,16 @@ class Message:
         mentions_me whether the text names us with an @
     """
 
-    __slots__ = ("text", "peer", "group", "ref", "id", "hash", "quote",
-        "author", "ts", "delivered", "name", "media", "data", "_chat",
-        "_ack")
+    __slots__ = ("text", "peer", "group", "topic", "ref", "id", "hash",
+        "quote", "author", "ts", "delivered", "name", "media", "data",
+        "_chat", "_ack")
 
-    def __init__(self, text="", peer=0, group=None, ref=0, quote=None,
-        author=None):
+    def __init__(self, text="", peer=0, group=None, topic=None, ref=0,
+        quote=None, author=None):
         self.text = text
         self.peer = peer
         self.group = group
+        self.topic = topic
         self.ref = ref
         self.id = 0
         self.hash = _quote_hash(text.encode("utf-8")) if text else 0
@@ -824,12 +905,15 @@ class Message:
 
     @property
     def where(self):
-        """A short label of where this lives: '02', or '02@0007' in a group."""
+        """A short label of where this lives: '02', a group, a topic."""
 
-        if self.group is None:
-            return "%02x" % self.peer
+        if self.topic is not None:
+            return self.topic.where
 
-        return "%02x@%04x" % (self.peer, self.group)
+        if self.group is not None:
+            return self.group.where
+
+        return "%02x" % self.peer
 
     @property
     def mentions_me(self):
@@ -862,6 +946,138 @@ class Message:
         return "Message(%s: %r)" % (self.where, self.text)
 
 
+class Topic:
+    """
+    A chat of its own inside a one-to-one chat or a group.
+
+    Either side of a one-to-one chat sets one up, in a group only the owner
+    can; every member can write in it. Attributes:
+
+        id      the random 64-bit id it is known by
+        name    what it shows as, empty after a removal
+        color   0xRRGGBB, chosen by whoever set it up
+        peer    the device its chat belongs to, or None in a group
+        group   the Group it is under, or None in a one-to-one chat
+    """
+
+    __slots__ = ("chat", "id", "name", "color", "peer", "group")
+
+    def __init__(self, chat, id, name="", color=0, peer=None, group=None):
+        self.chat = chat
+        self.id = id
+        self.name = name
+        self.color = color
+        self.peer = peer
+        self.group = group
+
+    @property
+    def where(self):
+        if self.group is not None:
+            return "%s#%016x" % (self.group.where, self.id)
+
+        return "%02x#%016x" % (self.peer, self.id)
+
+    def send(self, text, ref=None):
+        return self.chat.send(self, text, ref)
+
+    def reply(self, text, to, ref=None):
+        return self.chat.reply(self, text, to, ref)
+
+    def typing(self, on):
+        self.chat.typing(on, self)
+
+    def __repr__(self):
+        return "Topic(%s, %r)" % (self.where, self.name)
+
+
+class Group:
+    """
+    A group chat, known by its owner and a random 64-bit id.
+
+    The owner decides the members and the name and sends the roster around;
+    everyone else knows the group through the rosters that arrive. Members
+    is the set of device ids in the roster, our own included when it is
+    there. Attributes:
+
+        owner    the device that set the group up
+        id       the random id the owner gave it
+        serial   the serial of the roster we last heard of
+        name     what the owner called it last
+        state    open, ended, left or removed
+        members  the device ids the roster lists
+        topics   its topics, by id
+
+    A group that ended, that we left or that removed us freezes: nothing
+    can be sent in it anymore.
+    """
+
+    __slots__ = ("chat", "owner", "id", "serial", "name", "state",
+        "members", "topics", "stale")
+
+    def __init__(self, chat, owner, id, serial=0, name="", state="open",
+        members=()):
+        self.chat = chat
+        self.owner = owner
+        self.id = id
+        self.serial = serial
+        self.name = name
+        self.state = state
+        self.members = set(members)
+        self.topics = {}
+        self.stale = set()
+
+    @property
+    def owned(self):
+        """Whether we are the owner, the only one that can change this."""
+
+        return self.owner == self.chat.spi
+
+    @property
+    def key(self):
+        return (self.owner, self.id)
+
+    @property
+    def where(self):
+        return "g%02x%016x" % (self.owner, self.id)
+
+    @property
+    def others(self):
+        """The members we can send to, ourselves left out."""
+
+        return sorted(self.members - {self.chat.spi})
+
+    def send(self, text, ref=None, topic=None):
+        return self.chat.send(self, text, ref, topic=topic)
+
+    def reply(self, text, to, ref=None, topic=None):
+        return self.chat.reply(self, text, to, ref, topic=topic)
+
+    def typing(self, on, topic=None):
+        self.chat.typing(on, self if topic is None else topic)
+
+    def __repr__(self):
+        return "Group(%s, %r, %d)" % (self.where, self.name, self.serial)
+
+
+def _roster_bits(members):
+    """The roster a wire carries for these device ids."""
+
+    bits = bytearray(ROSTER_BITS)
+
+    for id in members:
+        if 0 < id < PEERS_PER_FLOCK:
+            bits[id // 8] |= 1 << (id % 8)
+
+    return bytes(bits)
+
+
+def _roster_members(bits):
+    """The device ids a roster's bits list."""
+
+    return set(id for id in range(1, PEERS_PER_FLOCK)
+        if id < len(bits) * 8 and bits[id // 8] & (1 << (id % 8)))
+
+
 class Peer:
     """
     A device in our flock, as far as this chat knows it.
@@ -873,11 +1089,12 @@ class Peer:
         name      the name Covenant signed for it, once that verifies;
                   empty if it has no name or if we could not check one
         present   it told the cathedral it is around
-        member    it is in the group we joined
+        member    it is in one of our groups
         online    a live tunnel reaches it right now
         typing    it said it is typing
         opened    you marked its chat open, so we keep signaling it
         link      how we reach it: none, connecting, relay or p2p
+        topics    its one-to-one topics, by id
         avatar    the bytes it last sent us as its picture, None if it has
                   none or has taken it away
     """
@@ -889,17 +1106,28 @@ class Peer:
         self.signed = False
         self._dirty = False
         self.present = False
-        self.member = False
         self.typing = False
         self.typing_out = False
+        self.typed_topic = 0
+        self.typed_where = None
         self.opened = False
         self.pushed = 0
         self.active = 0
         self.outbox = []
-        self.signal_tunnel = None
-        self.group_tunnel = None
+        self.tunnel = None
+        self.topics = {}
         self.avatar = None
         self._chat = chat
+
+    @property
+    def member(self):
+        """Whether one of our open groups lists this device."""
+
+        for group in self._chat.groups.values():
+            if group.state == "open" and self.id in group.members:
+                return True
+
+        return False
 
     @property
     def avatar(self):
@@ -976,10 +1204,11 @@ class _Seen:
 
     A token of zero means the message is acked and we are done with it,
     anything else means we handed it to the application and are waiting for
-    it to say it kept the message.
+    it to say it kept the message. A held slot came in for a group whose
+    roster had not arrived yet: it waits for that, acked nothing.
     """
 
-    __slots__ = ("msgid", "hash", "size", "token", "age", "msg")
+    __slots__ = ("msgid", "hash", "size", "token", "age", "msg", "hold")
 
     def __init__(self):
         self.msgid = 0
@@ -988,13 +1217,29 @@ class _Seen:
         self.token = 0
         self.age = 0
         self.msg = None
+        self.hold = None
+
+
+class _GTag:
+    """What a held message says about its group on the wire."""
+
+    __slots__ = ("kind", "owner", "id", "serial", "state", "bits")
+
+    def __init__(self, kind, owner, id, serial, state=None, bits=None):
+        self.kind = kind
+        self.owner = owner
+        self.id = id
+        self.serial = serial
+        self.state = state
+        self.bits = bits
 
 
 class _Held:
     """A message we hold for a peer until its copy has been acked."""
 
     __slots__ = ("ref", "text", "quote", "blob", "name", "msgid", "age",
-        "pending", "sent", "group", "tally", "delivered")
+        "pending", "sent", "group", "topic", "tally", "internal",
+        "since", "signal", "retry", "backoff", "delivered")
 
     def __init__(self, ref, text, quote=None, blob=None, name=None):
         self.ref = ref
@@ -1007,7 +1252,13 @@ class _Held:
         self.pending = False
         self.sent = False
         self.group = None
+        self.topic = None
         self.tally = None
+        self.internal = False
+        self.since = _ms()
+        self.signal = 0
+        self.retry = 0
+        self.backoff = 0
         self.delivered = False
 
 
@@ -1137,8 +1388,8 @@ class _Liturgy:
     A libkyrka context that only ever talks to a cathedral.
 
     The signaling liturgy tells us which peers are around and lets us say
-    which peers we want; a group liturgy tells us who is in a group; the
-    presence liturgy puts us in the list Vigil shows for a liturgy_group.
+    which peers we want; the presence liturgy puts us in the list Vigil
+    shows for a liturgy_group.
     """
 
     def __init__(self, chat, group, remembrance, domain=GROUP_DOMAIN):
@@ -1187,7 +1438,7 @@ class _Liturgy:
         self.chat._liturgy(self.ctx, want)
 
     def poll_all(self):
-        """Ask the cathedral about the whole flock, this is how groups list."""
+        """Ask the cathedral about the whole flock, as presence does."""
 
         self.signal(None)
 
@@ -1362,18 +1613,15 @@ class _Link:
 
 class _Tunnel(_Link):
     """
-    A chat tunnel to one peer, either a one-to-one one or one that is in
-    the group we joined. Both carry exactly the same frames; a group tunnel
-    keeps its unacked messages to itself instead of in the peer outbox,
-    because a peer that leaves the group no longer owes us anything.
+    A chat tunnel to one peer. Everything for or from a peer rides this one
+    tunnel, group frames and topics included; a group is a wrapper, not a
+    path of its own.
     """
 
-    def __init__(self, chat, peer, group):
+    def __init__(self, chat, peer):
         super().__init__(chat)
 
         self.peer = peer
-        self.group = group
-        self.is_group = group != SIGNAL_GROUP
 
         self.local_uid = os.urandom(8)
         self.remote_uid = None
@@ -1382,10 +1630,9 @@ class _Tunnel(_Link):
         self.greeted = False
         self.heard = False
         self.features = 0
-        self.typing_sent = False
+        self.typed_sent = (False, 0, 0, 0)
 
         self.sendq = []
-        self.waitq = []
         self.xfer = None
         self.rxfer = None
         self.avatar = None
@@ -1394,23 +1641,17 @@ class _Tunnel(_Link):
         self.seen = [_Seen() for _ in range(SEEN_MAX)]
         self.seen_next = 0
 
-        if self.is_group:
-            peer.group_tunnel = self
-        else:
-            peer.signal_tunnel = self
+        peer.tunnel = self
 
         # Whatever we were already holding for this peer gets an id here.
-        for held in self._held():
+        for held in peer.outbox:
             if not held.pending:
                 self._queue(held)
 
     def configure(self):
-        flock = self.chat.flock | (GROUP_DOMAIN if self.is_group
-            else FLOCK_DOMAIN)
-
         self.ctx.cathedral_configure(**self.chat._cathedral_cfg(
             self, (self.chat.spi << TUNNEL_SHIFT) | self.peer.id,
-            0, flock, False, self.hops()))
+            0, self.chat.flock | FLOCK_DOMAIN, False, self.hops()))
 
     @property
     def alive(self):
@@ -1421,9 +1662,6 @@ class _Tunnel(_Link):
 
     def went_online(self):
         self.chat._emit("on_peer", self.peer)
-
-    def _held(self):
-        return self.waitq if self.is_group else self.peer.outbox
 
     #
     # Getting things out.
@@ -1447,34 +1685,117 @@ class _Tunnel(_Link):
         held.age = 0
 
     def send_heartbeat(self):
+        typed = self.chat._typing_state(self.peer.id)
+
         self.greeted = True
-        self.typing_sent = self.chat.group_typing if self.is_group \
-            else self.peer.typing_out
+        self.typed_sent = typed
         self.next_heartbeat = _ms() + (HOLEPUNCH_INTERVAL
             if _ms() < self.holepunch else HEARTBEAT_INTERVAL)
 
         return self.send_frame(heartbeat_pack(self.local_uid,
-            self.chat.nickname, self.typing_sent, self.chat.features,
+            self.chat.nickname, typed[0], self.chat.features,
             self.chat.name_instance, self.chat.name_proof,
-            self.peer.avatar_held))
+            self.peer.avatar_held, typed[1], typed[2], typed[3]))
 
     def send_ack(self, msgid):
         return self.send_frame(frame_pack(msgid, TYPE_ACK))
 
     def transmit(self, held):
-        """Put one held message on the wire, as plain text or as a reply."""
+        """
+        Put one held message on the wire. A peer that does not take topics
+        gets an empty text for a topic and the text alone for its messages,
+        a peer that does not take groups gets an empty text for anything
+        in one, exactly like Vigil sends them.
+        """
 
         data = held.text.encode("utf-8")
         held.age = _ms()
 
+        if held.group is not None:
+            if not self.features & FEATURE_GROUP:
+                self.send_frame(frame_pack(held.msgid, TYPE_TEXT))
+                return
+
+            self.send_frame(frame_pack(held.msgid, TYPE_GROUP,
+                self._group_payload(held, data)))
+            return
+
+        if held.topic is not None and held.topic[1] != 0:
+            if not self.features & FEATURE_TOPIC:
+                self._transmit_degraded(held, data)
+                return
+
+            if held.topic[0]:
+                body = TOPIC_HEAD.pack(held.topic[1], held.topic[2]) + data
+                self.send_frame(frame_pack(held.msgid, TYPE_TOPIC, body))
+            else:
+                author, hash = self._quote_wire(held)
+                body = TOPIC_TEXT_HEAD.pack(held.topic[1], author, hash) + data
+                self.send_frame(frame_pack(held.msgid, TYPE_TOPIC_TEXT, body))
+            return
+
         if held.quote is not None and held.quote.hash != 0 and \
             (self.features & FEATURE_REPLY):
-            author = self.chat.spi if held.quote.author == 0 \
-                else held.quote.author
-            body = REPLY_HEAD.pack(author, held.quote.hash) + data
-            self.send_frame(frame_pack(held.msgid, TYPE_REPLY, body))
+            self.send_frame(frame_pack(held.msgid, TYPE_REPLY,
+                REPLY_HEAD.pack(*self._quote_wire(held)) + data))
         else:
             self.send_frame(frame_pack(held.msgid, TYPE_TEXT, data))
+
+    def _transmit_degraded(self, held, data):
+        if held.topic[0]:
+            self.send_frame(frame_pack(held.msgid, TYPE_TEXT))
+            return
+
+        author, hash = self._quote_wire(held)
+
+        if hash != 0 and self.features & FEATURE_REPLY:
+            self.send_frame(frame_pack(held.msgid, TYPE_REPLY,
+                REPLY_HEAD.pack(author, hash) + data))
+        else:
+            self.send_frame(frame_pack(held.msgid, TYPE_TEXT, data))
+
+    def _quote_wire(self, held):
+        """The quote as the wire wants it: an author of 0 in the API is us."""
+
+        if held.quote is None:
+            return (0, 0)
+
+        if held.quote.author == 0:
+            return (self.chat.spi, held.quote.hash)
+
+        return (held.quote.author, held.quote.hash)
+
+    def _group_payload(self, held, data):
+        """One group frame: the head, then the frame it carries inside."""
+
+        tag = held.group
+
+        if tag.kind == "roster":
+            inner = ROSTER_HEAD.pack(tag.state) + tag.bits + data
+            itype = TYPE_ROSTER
+
+        elif tag.kind == "leave":
+            inner = b""
+            itype = TYPE_LEAVE
+
+        elif held.topic is not None and held.topic[1] != 0:
+            if held.topic[0]:
+                inner = TOPIC_HEAD.pack(held.topic[1], held.topic[2]) + data
+                itype = TYPE_TOPIC
+            else:
+                author, hash = self._quote_wire(held)
+                inner = TOPIC_TEXT_HEAD.pack(held.topic[1], author,
+                    hash) + data
+                itype = TYPE_TOPIC_TEXT
+        elif held.quote is not None and held.quote.hash != 0:
+            inner = REPLY_HEAD.pack(*self._quote_wire(held)) + data
+            itype = TYPE_REPLY
+
+        else:
+            inner = data
+            itype = TYPE_TEXT
+
+        return GROUP_HEAD.pack(tag.owner, tag.id, tag.serial, itype) + inner
 
     def manage(self):
         """Keys, the cathedral, heartbeats, and everything waiting to go."""
@@ -1491,10 +1812,9 @@ class _Tunnel(_Link):
         self._xfer_run(now)
         self._rxfer_check(now)
 
-        typed = self.chat.group_typing if self.is_group \
-            else self.peer.typing_out
+        typed = self.chat._typing_state(self.peer.id)
 
-        if not self.greeted or typed != self.typing_sent or \
+        if not self.greeted or typed != self.typed_sent or \
             now >= self.next_heartbeat:
             self.send_heartbeat()
 
@@ -1506,9 +1826,9 @@ class _Tunnel(_Link):
             if not held.sent:
                 held.sent = True
 
-                if not self.is_group:
+                if held.group is None:
                     self.chat._emit("on_sent", held.ref,
-                        self.chat._message_of(held, self.peer.id, None))
+                        self.chat._message_of(held, self.peer.id))
 
     def _resend(self, now):
         """
@@ -1518,17 +1838,28 @@ class _Tunnel(_Link):
         on a heartbeat is shown ahead of it for good.
         """
 
-        for held in self._held():
+        for held in self.peer.outbox:
             if held.msgid == 0 or held.blob is not None:
                 continue
 
-            # Replies wait until we know if our peer takes them.
+            # Replies, topics and groups wait for a heartbeat first.
             if not held.pending and now - held.age >= RESEND_INTERVAL and \
-                (not held.quote or self.heard):
+                (not self._waits(held) or self.heard):
                 held.pending = True
                 self.sendq.append(held)
 
             return
+
+    def _waits(self, held):
+        """Whether this message waits until we heard a heartbeat."""
+
+        if held.quote is not None and held.quote.hash != 0:
+            return True
+
+        if held.topic is not None and held.topic[1] != 0:
+            return True
+
+        return held.group is not None
 
     def _avatar_push(self):
         """
@@ -1602,7 +1933,7 @@ class _Tunnel(_Link):
             if not self.heard:
                 return
 
-            for held in list(self._held()):
+            for held in list(self.peer.outbox):
                 if held.blob is None or held.msgid == 0:
                     continue
 
@@ -1666,10 +1997,10 @@ class _Tunnel(_Link):
 
         xfer.sent[idx] = now
 
-        if not held.sent and not self.is_group:
+        if not held.sent and held.group is None:
             held.sent = True
             self.chat._emit("on_sent", held.ref,
-                self.chat._message_of(held, self.peer.id, None))
+                self.chat._message_of(held, self.peer.id))
 
     def _on_data_ack(self, msgid, length, payload):
         """Our peer told us which chunks of the blob it has."""
@@ -1729,9 +2060,15 @@ class _Tunnel(_Link):
             return
 
         if ftype == TYPE_TEXT:
-            self._on_text(msgid, length, payload, None)
+            self._on_text(msgid, length, payload, None, None, None)
         elif ftype == TYPE_REPLY:
-            self._on_reply(msgid, length, payload)
+            self._on_reply(msgid, length, payload, None)
+        elif ftype == TYPE_TOPIC:
+            self._on_topic(msgid, length, payload, None)
+        elif ftype == TYPE_TOPIC_TEXT:
+            self._on_topic_text(msgid, length, payload, None)
+        elif ftype == TYPE_GROUP:
+            self._on_group(msgid, length, payload)
         elif ftype == TYPE_ACK:
             self._on_ack(msgid)
         elif ftype == TYPE_HEARTBEAT:
@@ -1817,10 +2154,41 @@ class _Tunnel(_Link):
 
         kind, length, raw = DATA_HEAD.unpack_from(xfer.data, 0)
         name = _normalize(raw[:length])
+        flags = kind & (DATA_TOPIC | DATA_GROUP)
+        base = kind & ~flags
+        off = DATA_HEAD.size
+        group = None
+        topic = 0
+
+        if base == DATA_AVATAR and flags != 0:
+            self._data_discard(xfer)
+            return
+
+        if flags & DATA_GROUP:
+            if xfer.size < off + 13:
+                self._data_discard(xfer)
+                return
+            owner, gid, serial = struct.unpack_from("!BQI", xfer.data, off)
+            if owner == 0 or owner >= PEERS_PER_FLOCK or gid == 0:
+                self._data_discard(xfer)
+                return
+            group = (owner, gid, serial)
+            off += 13
+
+        if flags & DATA_TOPIC:
+            if xfer.size < off + 8:
+                self._data_discard(xfer)
+                return
+            topic = struct.unpack_from("!Q", xfer.data, off)[0]
+            if topic == 0:
+                self._data_discard(xfer)
+                return
+            off += 8
+
         slot = self._seen_slot(xfer.msgid, 0, None)
         slot.size = xfer.size
 
-        if kind != DATA_AVATAR and kind not in DATA_KINDS:
+        if base != DATA_AVATAR and base not in DATA_KINDS:
             self.send_ack(xfer.msgid)
             return
 
@@ -1828,19 +2196,35 @@ class _Tunnel(_Link):
             self.send_ack(xfer.msgid)
             return
 
-        if kind == DATA_AVATAR:
-            self._avatar_arrived(bytes(xfer.data[DATA_HEAD.size:]),
-                xfer.msgid)
+        if base == DATA_AVATAR:
+            self._avatar_arrived(bytes(xfer.data[off:]), xfer.msgid)
             return
 
-        msg = Message("", peer=self.peer.id,
-            group=self.group if self.is_group else None, author=self.peer.id)
+        if group is not None:
+            verdict = self.chat._group_check(self.peer.id, *group)
+            if verdict == "hold":
+                # Not stored and not acked, the chunk 0 probe starts it
+                # over after a minute and we look at it again then.
+                slot.token = self.chat._next_token()
+                return
+            if verdict == "drop":
+                slot.token = 0
+                self.send_ack(xfer.msgid)
+                return
+
+        grp = self.chat.groups.get((group[0], group[1])) \
+            if group is not None else None
+        topic_obj = self._topic_known(grp, topic)
+
+        msg = Message("", peer=self.peer.id, group=grp, topic=topic_obj,
+            author=self.peer.id)
         msg.id = xfer.msgid
         msg.name = name.decode("utf-8", "replace")
-        msg.media = DATA_KINDS[kind]
-        msg.data = bytes(xfer.data[DATA_HEAD.size:])
+        msg.media = DATA_KINDS[base]
+        msg.data = bytes(xfer.data[off:])
         msg._chat = self.chat
 
+        slot.msg = msg
         slot.token = self.chat._next_token()
 
         if self.chat.auto_ack:
@@ -1851,6 +2235,34 @@ class _Tunnel(_Link):
 
         self.peer.active = _ms()
         self.chat._emit("on_data", msg)
+
+    def _data_discard(self, xfer):
+        """Data in a bad group or topic, dropped and acked like Vigil does."""
+
+        slot = self._seen_slot(xfer.msgid, 0, None)
+        slot.size = xfer.size
+        slot.token = 0
+        self.send_ack(xfer.msgid)
+
+    def _topic_known(self, grp, topic):
+        """The Topic a message is in, made whole if we only know its id."""
+
+        if not topic:
+            return None
+
+        if grp is not None:
+            known = grp.topics.get(topic)
+            if known is None:
+                known = Topic(self.chat, topic, peer=None, group=grp)
+                grp.topics[topic] = known
+            return known
+
+        known = self.peer.topics.get(topic)
+        if known is None:
+            known = Topic(self.chat, topic, peer=self.peer.id)
+            self.peer.topics[topic] = known
+
+        return known
 
     def _data_ack(self, msgid, xfer, count):
         """Tell our peer which chunks we have, all of them without an xfer."""
@@ -1894,7 +2306,8 @@ class _Tunnel(_Link):
         self.chat.rxfers -= 1
 
     def _on_heartbeat(self, payload):
-        uid, nick, typing, features, instance, signature, have = \
+        uid, nick, typing, features, instance, signature, have, \
+            typing_owner, typing_group, typing_topic = \
             heartbeat_unpack(payload)
         name = nick.split(b"\x00", 1)[0]
 
@@ -1915,9 +2328,13 @@ class _Tunnel(_Link):
             self.avatar_have = have
             self.avatar_serial = 0
 
-        if self.peer.typing != typing:
-            self.peer.typing = typing
-            self.chat._emit("on_typing", self.peer, typing)
+        typed, where = self.chat._typing_seen(self.peer, typing,
+            typing_owner, typing_group, typing_topic)
+
+        if (self.peer.typing, self.peer.typed_where) != (typed, where):
+            self.peer.typing = typed
+            self.peer.typed_where = where
+            self.chat._emit("on_typing", self.peer, typed, where)
 
         if self.remote_uid == uid:
             return
@@ -1930,6 +2347,7 @@ class _Tunnel(_Link):
                 slot.hash = 0
                 slot.token = 0
                 slot.msg = None
+                slot.hold = None
 
             self._avatar_drop()
             self.avatar_serial = 0
@@ -1937,7 +2355,13 @@ class _Tunnel(_Link):
 
         self.remote_uid = uid
 
-    def _on_text(self, msgid, length, payload, quote):
+    def _on_text(self, msgid, length, payload, quote, gtag, tinfo):
+        """
+        One text, as it came out of a text, reply, topic text or group
+        frame. gtag is the (owner, id, serial) it came in under, tinfo the
+        topic id it names, both None in a plain one-to-one chat.
+        """
+
         if length == 0:
             self.send_ack(msgid)
             return
@@ -1954,11 +2378,30 @@ class _Tunnel(_Link):
                 self.send_ack(msgid)
                 return
 
+            if slot.hold is not None:
+                # It waited for a roster; look at it again against ours.
+                self._check_hold(slot)
+                return
+
             if _ms() - slot.age < STORE_WAIT:
                 # The application still has it in hand, do not spoil it.
                 return
 
             # The application never took it back, so it gets it again.
+            if gtag is not None:
+                verdict = self.chat._group_check(self.peer.id, *gtag)
+
+                if verdict == "hold":
+                    slot.age = _ms()
+                    slot.hold = ("message", gtag, tinfo)
+                    return
+
+                if verdict == "drop":
+                    slot.token = 0
+                    slot.msg = None
+                    self.send_ack(msgid)
+                    return
+
             msg = slot.msg
             slot.token = self.chat._next_token()
             slot.age = _ms()
@@ -1968,17 +2411,32 @@ class _Tunnel(_Link):
 
             return
 
+        grp = self.chat.groups.get(gtag[:2]) if gtag is not None else None
         data = _normalize(raw)
 
         msg = Message(data.decode("utf-8", "replace"), peer=self.peer.id,
-            group=self.group if self.is_group else None, quote=quote,
-            author=self.peer.id)
+            group=grp, quote=quote, author=self.peer.id)
         msg.id = msgid
         msg.hash = _quote_hash(data)
+        msg.topic = self._topic_known(grp, tinfo) if gtag is None or \
+            grp is not None else None
         msg._chat = self.chat
 
         slot = self._seen_slot(msgid, _fnv1a(raw), msg)
         slot.token = self.chat._next_token()
+
+        if gtag is not None:
+            verdict = self.chat._group_check(self.peer.id, *gtag)
+
+            if verdict == "hold":
+                slot.hold = ("message", gtag, tinfo)
+                return
+
+            if verdict == "drop":
+                slot.token = 0
+                slot.msg = None
+                self.send_ack(msgid)
+                return
 
         if self.chat.auto_ack:
             slot.token = 0
@@ -1990,7 +2448,55 @@ class _Tunnel(_Link):
         self.chat.rx += length
         self.chat._emit("on_message", msg)
 
-    def _on_reply(self, msgid, length, payload):
+    def _check_hold(self, slot):
+        """A held frame came again, see if our roster can deal with it now."""
+
+        kind = slot.hold[0]
+        gtag = slot.hold[1]
+        verdict = self.chat._group_check(self.peer.id, *gtag)
+
+        if verdict == "hold":
+            slot.age = _ms()
+            return
+
+        if verdict == "drop":
+            slot.hold = None
+            slot.token = 0
+            slot.msg = None
+            self.send_ack(slot.msgid)
+            return
+
+        if kind == "message":
+            msg = slot.msg
+            msg.group = self.chat.groups.get(gtag[:2])
+            msg.topic = self._topic_known(msg.group, slot.hold[2])
+            slot.hold = None
+            slot.token = self.chat._next_token()
+            slot.age = _ms()
+
+            if self.chat.auto_ack:
+                slot.token = 0
+                self.send_ack(slot.msgid)
+            else:
+                msg._ack = (self, slot)
+
+            self.peer.active = _ms()
+            self.chat._emit("on_message", msg)
+            return
+
+        tid, color, name = slot.hold[2], slot.hold[3], slot.hold[4]
+        slot.hold = None
+        slot.token = 0
+
+        if name == b"":
+            self.chat._topic_remove(self.peer, gtag, tid)
+        else:
+            self.chat._topic_set(self.peer, gtag, tid, color & 0xffffff,
+                name.decode("utf-8", "replace"))
+
+        self.send_ack(slot.msgid)
+
+    def _on_reply(self, msgid, length, payload, gtag):
         if length < REPLY_HEAD.size:
             return
 
@@ -2003,7 +2509,150 @@ class _Tunnel(_Link):
         quote = Quote(author, hash) if hash != 0 else None
 
         self._on_text(msgid, length - REPLY_HEAD.size,
-            payload[REPLY_HEAD.size:], quote)
+            payload[REPLY_HEAD.size:], quote, gtag, None)
+
+    def _on_topic(self, msgid, length, payload, gtag):
+        """Our peer set up a topic, or removed one with an empty name."""
+
+        if length < TOPIC_HEAD.size:
+            return
+
+        if length - TOPIC_HEAD.size > TOPIC_NAME_MAX:
+            self.send_ack(msgid)
+            return
+
+        tid, color = TOPIC_HEAD.unpack_from(payload, 0)
+
+        if tid == 0:
+            self.send_ack(msgid)
+            return
+
+        raw = payload[:length]
+        slot = self._seen_find(msgid, _fnv1a(raw))
+
+        self.peer.active = _ms()
+
+        if slot is not None:
+            if slot.token == 0:
+                self.send_ack(msgid)
+                return
+            if slot.hold is not None:
+                self._check_hold(slot)
+                return
+            return
+
+        name = _normalize(payload[TOPIC_HEAD.size:length])
+
+        if gtag is not None:
+            verdict = self.chat._group_check(self.peer.id, *gtag)
+
+            if verdict == "hold":
+                slot = self._seen_slot(msgid, _fnv1a(raw), None)
+                slot.token = self.chat._next_token()
+                slot.hold = ("topic", gtag, tid, color, name)
+                return
+
+            if verdict == "drop":
+                slot = self._seen_slot(msgid, _fnv1a(raw), None)
+                self.send_ack(msgid)
+                return
+
+        if name == b"":
+            self.chat._topic_remove(self.peer, gtag, tid)
+        else:
+            self.chat._topic_set(self.peer, gtag, tid, color & 0xffffff,
+                name.decode("utf-8", "replace"))
+
+        self.send_ack(msgid)
+
+    def _on_topic_text(self, msgid, length, payload, gtag):
+        if length < TOPIC_TEXT_HEAD.size:
+            return
+
+        tid, author, hash = TOPIC_TEXT_HEAD.unpack_from(payload, 0)
+
+        if tid == 0:
+            self.send_ack(msgid)
+            return
+
+        if author == 0 or author == self.chat.spi:
+            author = self.chat.spi
+
+        quote = Quote(author, hash) if hash != 0 else None
+
+        self._on_text(msgid, length - TOPIC_TEXT_HEAD.size,
+            payload[TOPIC_TEXT_HEAD.size:], quote, gtag, tid)
+
+    def _on_group(self, msgid, length, payload):
+        """
+        A frame in a group. What we cannot use is acked right away so our
+        peer stops sending it, like Vigil does.
+        """
+
+        if length < GROUP_HEAD.size:
+            return
+
+        owner, gid, serial, itype = GROUP_HEAD.unpack_from(payload, 0)
+        off = GROUP_HEAD.size
+        rest = length - off
+
+        if owner == 0 or owner >= PEERS_PER_FLOCK or gid == 0:
+            self.send_ack(msgid)
+            return
+
+        gtag = (owner, gid, serial)
+
+        if itype == TYPE_TEXT:
+            self._on_text(msgid, rest, payload[off:], None, gtag, None)
+        elif itype == TYPE_REPLY:
+            self._on_reply(msgid, rest, payload[off:], gtag)
+        elif itype == TYPE_TOPIC:
+            if owner != self.peer.id:
+                self.send_ack(msgid)
+                return
+            self._on_topic(msgid, rest, payload[off:], gtag)
+        elif itype == TYPE_TOPIC_TEXT:
+            self._on_topic_text(msgid, rest, payload[off:], gtag)
+        elif itype == TYPE_ROSTER:
+            self._on_roster(msgid, rest, payload[off:], gtag)
+        elif itype == TYPE_LEAVE:
+            if owner != self.chat.spi:
+                self.send_ack(msgid)
+                return
+            self.chat._member_left(self.peer.id, gid, msgid, self)
+        else:
+            self.send_ack(msgid)
+
+    def _on_roster(self, msgid, length, payload, gtag):
+        owner, gid, serial = gtag
+
+        if length < ROSTER_HEAD.size:
+            self.send_ack(msgid)
+            return
+
+        if owner != self.peer.id:
+            self.send_ack(msgid)
+            return
+
+        if length < ROSTER_HEAD.size + ROSTER_BITS:
+            self.send_ack(msgid)
+            return
+
+        if length - ROSTER_HEAD.size - ROSTER_BITS > GROUP_NAME_MAX:
+            self.send_ack(msgid)
+            return
+
+        state = payload[0]
+
+        if state not in (GROUP_OPEN, GROUP_ENDED):
+            self.send_ack(msgid)
+            return
+
+        bits = payload[ROSTER_HEAD.size:ROSTER_HEAD.size + ROSTER_BITS]
+        name = _normalize(payload[ROSTER_HEAD.size + ROSTER_BITS:length])
+
+        self.chat._apply_roster(owner, gid, serial, state, bits,
+            name.decode("utf-8", "replace"), msgid, self)
 
     def _on_ack(self, msgid):
         if self.avatar is not None and self.avatar.msgid == msgid:
@@ -2013,7 +2662,7 @@ class _Tunnel(_Link):
             self.avatar = None
             return
 
-        for held in list(self._held()):
+        for held in list(self.peer.outbox):
             if held.msgid != msgid:
                 continue
 
@@ -2023,14 +2672,15 @@ class _Tunnel(_Link):
             if self.xfer is not None and self.xfer.held is held:
                 self.xfer = None
 
-            self._held().remove(held)
+            self.peer.outbox.remove(held)
             held.delivered = True
+            self.peer.active = _ms()
 
-            if self.is_group:
+            if held.tally is not None:
                 self.chat._tally_update(held.tally, 1)
-            else:
+            elif held.group is None:
                 self.chat._emit("on_delivered", held.ref,
-                    self.chat._message_of(held, self.peer.id, None))
+                    self.chat._message_of(held, self.peer.id))
 
             return
 
@@ -2057,6 +2707,7 @@ class _Tunnel(_Link):
         slot.token = 0
         slot.msg = msg
         slot.age = _ms()
+        slot.hold = None
 
         return slot
 
@@ -2071,18 +2722,14 @@ class _Tunnel(_Link):
         for held in self.sendq:
             held.pending = False
 
-        if self.is_group:
-            for held in self.waitq:
-                self.chat._tally_update(held.tally, 0)
-            self.waitq = []
-            self.peer.group_tunnel = None
-        else:
-            # Unacked messages stay with the peer and get new ids on the
-            # next tunnel, they are not this tunnel's to throw away.
-            for held in self.peer.outbox:
-                held.pending = False
-                held.msgid = 0
-            self.peer.signal_tunnel = None
+        # Unacked messages stay with the peer and get new ids on the next
+        # tunnel, they are not this tunnel's to throw away.
+        for held in self.peer.outbox:
+            held.pending = False
+            held.msgid = 0
+
+        if self.peer.tunnel is self:
+            self.peer.tunnel = None
 
         self.chat._forget(self)
 
@@ -2445,24 +3092,22 @@ class Call(_Link):
 
 class GospelChat:
     """
-    A gospel chat: text both ways, images out, data in with take_data, and
-    voice calls, which ring here with take_calls.
+    A gospel chat: text both ways, images out, data in with take_data,
+    topics, roster groups and voice calls, which ring here with take_calls.
 
     Arguments:
         config      a GospelConfig, the path to a Vigil configuration file,
                     or the contents of one as a string
         nickname    the 2..16 alphanumeric name peers see you under, or ""
                     to send no nickname
-        group       join this group on start up, 0 (the default) to join
-                    none. This is not the `liturgy_group` from the config,
-                    that one is what calls signal in.
         auto_ack    acknowledge messages as they arrive, on by default; with
                     False you call ack() on a Message once you stored it
         p2p         try direct paths before relaying, overriding the config
         cathedrals  [(host, port), ...] to use instead of the configured one
         signal_all  signal every device in the flock rather than only the
                     ones you hold messages for or have a chat open with
-        features    the feature bits to announce; by default none, plus the
+        features    the feature bits to announce; reply, topic and group are
+                    always on, plus the data bit with take_data and the
                     signed-name bit if our own name verifies against the
                     flock key in the configuration
         take_data   receive images, files and voice messages through on_data
@@ -2475,6 +3120,11 @@ class GospelChat:
                     The devices there are in the callable attribute.
         take_calls  let devices call us, through on_call_ring. Needs opuslib,
                     as does call().
+        roster_cache
+                    the file the groups we know are kept in so a restart
+                    does not lose its rosters; pass False to keep them in
+                    memory only. Defaults to groups-<id>-<flock>.json under
+                    the vigil-python state directory.
 
     Hooks, either overridden in a subclass or assigned as plain functions:
 
@@ -2487,10 +3137,19 @@ class GospelChat:
         on_peer(peer)                   a peer became reachable
         on_peer_gone(peer)              we can no longer reach a peer
         on_name(peer)                   a peer changed its nickname
-        on_typing(peer, typing)         a peer started or stopped typing
-        on_joined(peer)                 a peer joined our group
-        on_left(peer)                   a peer left our group
+        on_typing(peer, typing, where)  a peer started or stopped typing,
+                                        where is the Topic or Group it is
+                                        typing in, None in a one-to-one chat
         on_offline()                    the cathedral stopped answering
+        on_topic_create(topic)          a topic was set up, in a chat or
+                                        in a group
+        on_topic_delete(topic)          a topic was removed
+        on_roster(group)                the owner sent a new roster
+        on_name_change(group, name)     a group we are in was renamed
+        on_member_join(group, peer)     a peer joined a group we are in
+        on_member_leave(group, peer)    a peer left one or was removed from it
+        on_group_state(group)           a group became known to us, ended,
+                                        we left it or it removed us
         on_call_ring(call)              a peer proved it is calling us, it
                                         rings until you answer() or hangup()
         on_call_talking(call)           the first audio of a call arrived
@@ -2499,9 +3158,10 @@ class GospelChat:
         on_call_end(call, reason)       a call is over, see Call.reason
     """
 
-    def __init__(self, config, nickname="", group=None, auto_ack=True,
-        p2p=None, cathedrals=None, signal_all=False, features=None,
-        discoverable=False, take_data=False, take_calls=False):
+    def __init__(self, config, nickname="", auto_ack=True, p2p=None,
+        cathedrals=None, signal_all=False, features=None,
+        discoverable=False, take_data=False, take_calls=False,
+        roster_cache=None):
         if isinstance(config, GospelConfig):
             cfg = config
         elif isinstance(config, (bytes, bytearray)) or "\n" in str(config):
@@ -2535,7 +3195,7 @@ class GospelChat:
         self.name_status = self._own_name(cfg)
 
         if features is None:
-            features = FEATURE_NAME if self.named else FEATURES
+            features = FEATURES | (FEATURE_NAME if self.named else 0)
 
         if take_data:
             features |= FEATURE_DATA
@@ -2550,21 +3210,22 @@ class GospelChat:
         self.avatar_serial = 0
 
         self.nickname = self._check_nick(nickname)
-        self.group_typing = False
 
         self.peers = {}
+        self.groups = {}
         self.cathedrals = []
         self.signaling = None
-        self.discovery = None
         self.presence = None
         self.call_signaling = None
         self.callable = set()
         self.active_call = None
         self.take_calls = take_calls
-        self.group = 0
         self.tallies = []
         self.rx = 0
         self.tx = 0
+
+        # The group we are typing in, if we are typing in one at all.
+        self._typing_ctx = None
 
         self._refs = 0
         self._tokens = 0
@@ -2575,6 +3236,15 @@ class GospelChat:
         self._owners = {}
         self._running = True
         self._closing = False
+
+        if roster_cache is None:
+            self.roster_cache = os.path.join(_cache_path(),
+                "groups-%02x-%016x.json" % (cfg.spi, cfg.cathedral_flock))
+        else:
+            self.roster_cache = roster_cache and os.fspath(roster_cache)
+
+        if self.roster_cache:
+            self._load_cache()
 
         self._resolve(cathedrals or [(cfg.cathedral_host, cfg.cathedral_port)])
 
@@ -2593,38 +3263,51 @@ class GospelChat:
             _opus()
             self._call_liturgy()
 
-        # liturgy_group in a Vigil configuration is what calls signal in,
-        # chats start in no group.
-        if group is None:
-            group = 0
-
-        if group:
-            self.join(group)
-
     #
     # What a program calls.
     #
 
-    def send(self, peer, text, ref=None):
+    def send(self, target, text, ref=None, topic=None):
         """
-        Send a text message to the device with the given id, 01 .. fe.
+        Send a text message and return the Message that describes it.
 
-        It waits in that peer's outbox until the peer has stored it, so it
-        still gets through if the peer was asleep. Returns a Message.
+        The target says where it goes: a device id for a one-to-one chat,
+        a Group for all of its members, or a Topic, which sits under one
+        device or under a group. `topic` sends a group message in one of
+        the group's topics, `ref` is yours to keep for on_sent and
+        on_delivered.
         """
 
-        self._check_peer(peer)
+        if isinstance(target, Group):
+            return self._send_group(target, text, None,
+                self._topic_of(topic), ref)
+
+        if isinstance(target, Topic):
+            if target.group is not None:
+                return self._send_group(target.group, text, None, target, ref)
+
+            self._check_peer(target.peer)
+            return self._send_topic_text(target, text, None, ref)
+
+        self._check_peer(target)
         text = self._check_text(text)
 
-        held = self._hold(peer, text, None, ref)
-        tunnel = self.peer(peer).signal_tunnel
+        if target == self.spi:
+            msg = Message(text, peer=target, ref=self._new_ref(ref),
+                author=target)
+            msg._chat = self
+
+            return msg
+
+        held = self._hold(target, text, None, ref)
+        tunnel = self.peer(target).tunnel
 
         if tunnel is not None:
             tunnel._queue(held)
 
         self._signal()
 
-        return self._message_of(held, peer, None)
+        return self._message_of(held, target)
 
     def call(self, peer):
         """
@@ -2650,140 +3333,434 @@ class GospelChat:
 
         return call
 
-    def reply(self, peer, text, to, ref=None):
+    def reply(self, target, text, to, ref=None, topic=None):
         """
-        Reply to a message in a one-to-one chat. `to` is the Message being
-        answered, or a Quote for one of our own.
+        Send a reply and return its Message, to the same kinds of target
+        send() takes. `to` is the Message being answered, or a Quote for
+        one of our own.
         """
 
-        self._check_peer(peer)
+        quote = self._quote_of(to)
+
+        if isinstance(target, Group):
+            return self._send_group(target, text, quote,
+                self._topic_of(topic), ref)
+
+        if isinstance(target, Topic):
+            if target.group is not None:
+                return self._send_group(target.group, text, quote, target,
+                    ref)
+
+            self._check_peer(target.peer)
+            return self._send_topic_text(target, text, quote, ref)
+
+        self._check_peer(target)
         text = self._check_text(text, REPLY_MAX)
 
-        held = self._hold(peer, text, self._quote_of(to), ref)
-        tunnel = self.peer(peer).signal_tunnel
+        held = self._hold(target, text, quote, ref)
+        tunnel = self.peer(target).tunnel
 
         if tunnel is not None:
             tunnel._queue(held)
 
         self._signal()
 
-        return self._message_of(held, peer, None)
+        return self._message_of(held, target)
 
-    def send_group(self, text, ref=None, quote=None):
-        """
-        Send a text message to every member of our group we have a tunnel
-        with, one that is down gets it when it comes back. A member that left
-        by then does not. on_group_delivered follows as they ack it.
-        """
+    def _send_topic_text(self, topic, text, quote, ref):
+        """A reply in a topic carries less, a text in one carries less too."""
 
-        if self.group == 0:
-            raise GospelError("we are not in a group")
+        limit = REPLY_MAX if quote is not None else TOPIC_MAX
+        text = self._check_text(text, limit)
 
-        text = self._check_text(text,
-            MESSAGE_MAX if quote is None else REPLY_MAX)
+        held = self._hold(topic.peer, text, quote, ref)
+        held.topic = (0, topic.id, 0)
 
-        tally = _Tally(self._new_ref(ref), self.group)
+        tunnel = self.peer(topic.peer).tunnel
 
-        for id in sorted(self.peers):
-            target = self.peers[id]
-
-            if id == self.spi or not target.member:
-                continue
-
-            tunnel = target.group_tunnel
-
-            if tunnel is None:
-                continue
-
-            held = _Held(tally.ref, text, quote)
-            held.tally = tally
-            held.group = self.group
-            tally.pending += 1
-
-            tunnel.waitq.append(held)
+        if tunnel is not None:
             tunnel._queue(held)
 
-        if tally.pending == 0:
-            raise GospelError("no member of the group to send to")
+        self._signal()
+
+        return self._message_of(held, topic.peer)
+
+    def _send_group(self, group, text, quote, topic, ref):
+        """One message, one copy per member, all riding their own tunnels."""
+
+        if group.state != "open":
+            raise GospelError("%s is %s" % (group.where, group.state))
+
+        limit = GROUP_TOPIC_MAX if topic is not None else \
+            GROUP_REPLY_MAX if quote is not None else GROUP_MAX
+
+        text = self._check_text(text, limit)
+
+        members = group.others
+
+        if not members:
+            raise GospelError("no member of %s to send to" % group.where)
+
+        tally = _Tally(self._new_ref(ref), group)
+
+        for id in members:
+            target = self.peer(id)
+            held = _Held(self._new_ref(None), text, quote)
+            held.tally = tally
+            held.group = _GTag("text", group.owner, group.id, group.serial)
+            held.topic = None if topic is None else (0, topic.id, 0)
+            held.since = _ms()
+            held.signal = _ms() + GROUP_RETRY_EAGER
+            held.backoff = GROUP_RETRY_START
+            held.retry = held.signal + held.backoff
+            tally.pending += 1
+
+            target.outbox.append(held)
+
+            if target.tunnel is not None:
+                target.tunnel._queue(held)
 
         self.tallies.append(tally)
+        self._signal()
 
-        msg = Message(text, peer=self.spi, group=self.group, ref=tally.ref,
-            quote=quote, author=self.spi)
+        msg = Message(text, peer=self.spi, group=group, topic=topic,
+            ref=tally.ref, quote=quote, author=self.spi)
         msg._chat = self
 
         return msg
 
-    def reply_group(self, text, to, ref=None):
-        """Send a reply to the group we joined."""
-
-        return self.send_group(text, ref, self._quote_of(to))
-
-    def send_image(self, peer, image, name=None, ref=None):
+    def send_image(self, target, image, name=None, ref=None):
         """
-        Send an image to a device: a path, or the bytes of a PNG, JPEG, GIF
-        or WebP of at most 4 MiB. name is the file name it arrives under,
-        by default that of the path.
+        Send an image and return its Message, to a device id, a Group or a
+        Topic: a path, or the bytes of a PNG, JPEG, GIF or WebP of at most
+        4 MiB. name is the file name it arrives under, by default that of
+        the path.
 
         It waits in the outbox like a message does, on_sent and on_delivered
-        follow it. A peer that takes no data gets a notice saying so instead.
+        follow it, group copies move the tally. A peer that takes no data
+        gets a message saying an image was sent instead.
         """
 
-        self._check_peer(peer)
+        if isinstance(target, (Group, Topic)):
+            return self._send_group_image(target, image, name, ref)
+
+        self._check_peer(target)
         blob, name = self._image_blob(image, name)
 
-        held = self._hold(peer, DATA_NOTICE, None, ref, blob, name)
-        tunnel = self.peer(peer).signal_tunnel
+        if target == self.spi:
+            msg = Message(DATA_NOTICE, peer=target, ref=self._new_ref(ref),
+                author=target)
+            msg.name = name
+            msg._chat = self
+
+            return msg
+
+        held = self._hold(target, DATA_NOTICE, None, ref, blob, name)
+        tunnel = self.peer(target).tunnel
 
         if tunnel is not None and held.msgid == 0:
             tunnel._queue(held)
 
         self._signal()
 
-        return self._message_of(held, peer, None)
+        return self._message_of(held, target)
 
-    def send_group_image(self, image, name=None, ref=None):
-        """
-        Send an image to every member of our group we have a tunnel with,
-        like send_group(). on_group_delivered follows as they ack it.
-        """
+    def _send_group_image(self, target, image, name, ref):
+        if isinstance(target, Topic):
+            group, topic = target.group, target
+        else:
+            group, topic = target, None
 
-        if self.group == 0:
-            raise GospelError("we are not in a group")
+        if group is None:
+            blob, name = self._image_blob(image, name)
+            held = self._hold(target.peer, DATA_NOTICE, None, ref,
+                self._tag_blob(blob, topic=target.id), name)
+            held.topic = (0, target.id, 0)
+
+            tunnel = self.peer(target.peer).tunnel
+
+            if tunnel is not None and held.msgid == 0:
+                tunnel._queue(held)
+
+            self._signal()
+
+            return self._message_of(held, target.peer)
+
+        if group.state != "open":
+            raise GospelError("%s is %s" % (group.where, group.state))
 
         blob, name = self._image_blob(image, name)
-        tally = _Tally(self._new_ref(ref), self.group)
+        members = group.others
 
-        for id in sorted(self.peers):
-            target = self.peers[id]
+        if not members:
+            raise GospelError("no member of %s to send to" % group.where)
 
-            if id == self.spi or not target.member:
-                continue
+        tally = _Tally(self._new_ref(ref), group)
 
-            tunnel = target.group_tunnel
-
-            if tunnel is None:
-                continue
-
-            held = _Held(tally.ref, DATA_NOTICE, None, blob, name)
+        for id in members:
+            target = self.peer(id)
+            held = _Held(self._new_ref(None), DATA_NOTICE, None, None, name)
+            held.blob = self._tag_blob(blob,
+                group=(group.owner, group.id, group.serial),
+                topic=None if topic is None else topic.id)
             held.tally = tally
-            held.group = self.group
+            held.group = _GTag("text", group.owner, group.id, group.serial)
+            held.since = _ms()
+            held.signal = _ms() + GROUP_RETRY_EAGER
+            held.backoff = GROUP_RETRY_START
+            held.retry = held.signal + held.backoff
             tally.pending += 1
 
-            tunnel.waitq.append(held)
-            tunnel._queue(held)
+            target.outbox.append(held)
 
-        if tally.pending == 0:
-            raise GospelError("no member of the group to send to")
+            if target.tunnel is not None:
+                target.tunnel._queue(held)
 
         self.tallies.append(tally)
+        self._signal()
 
-        msg = Message(DATA_NOTICE, peer=self.spi, group=self.group,
+        msg = Message(DATA_NOTICE, peer=self.spi, group=group, topic=topic,
             ref=tally.ref, author=self.spi)
         msg.name = name
         msg._chat = self
 
         return msg
+
+    @staticmethod
+    def _tag_blob(blob, group=None, topic=0):
+        """The parcel head for data in a group, a topic, or both."""
+
+        kind = DATA_HEAD.unpack_from(blob, 0)[0]
+        extra = b""
+
+        if group is not None:
+            kind |= DATA_GROUP
+            extra += struct.pack("!BQI", group[0], group[1], group[2])
+
+        if topic:
+            kind |= DATA_TOPIC
+            extra += struct.pack("!Q", topic)
+
+        return struct.pack("!B", kind) + blob[1:DATA_HEAD.size] + extra + \
+            blob[DATA_HEAD.size:]
+
+    #
+    # Topics.
+    #
+
+    def topic_create(self, target, name, color=0, id=None):
+        """
+        Set up a topic and return it, under the device with the given id or
+        under a Group. id is the random 64-bit number the topic is known
+        by, ours to pick when nobody names one. In a group only the owner
+        can set one up.
+        """
+
+        name = self._check_text(name, TOPIC_NAME_MAX)
+        tid = self._new_topic_id() if id is None else id
+
+        if not isinstance(tid, int) or tid == 0 or tid > 0xffffffffffffffff:
+            raise GospelError("a topic id is a 64 bit number, not %r" % id)
+
+        if isinstance(target, Group):
+            if not target.owned:
+                raise GospelError("only the owner of %s sets its topics"
+                    % target.where)
+            if target.state != "open":
+                raise GospelError("%s is %s" % (target.where, target.state))
+
+            topic = Topic(self, tid, name, color & 0xffffff, group=target)
+
+            target.topics[tid] = topic
+            self._queue_topic(target, topic)
+
+        else:
+            self._check_peer(target)
+
+            topic = Topic(self, tid, name, color & 0xffffff, peer=target)
+
+            self.peer(target).topics[tid] = topic
+
+            held = self._hold(target, name, None, self._new_ref(None))
+            held.topic = (1, tid, color & 0xffffff)
+
+            tunnel = self.peer(target).tunnel
+
+            if tunnel is not None:
+                tunnel._queue(held)
+
+        self._save_cache()
+        self._signal()
+
+        return topic
+
+    def topic_delete(self, topic):
+        """
+        Remove a topic, from a one-to-one chat or, for the owner, from a
+        group. Whatever waits in it is our peers' business from now on.
+        """
+
+        if topic.group is not None:
+            if not topic.group.owned:
+                raise GospelError("only the owner of %s removes its topics"
+                    % topic.group.where)
+
+            if topic.group.state == "open":
+                self._queue_topic(topic.group, topic, remove=True)
+
+            topic.group.topics.pop(topic.id, None)
+
+        else:
+            held = self._hold(topic.peer, "", None, self._new_ref(None))
+            held.topic = (1, topic.id, 0)
+
+            tunnel = self.peer(topic.peer).tunnel
+
+            if tunnel is not None:
+                tunnel._queue(held)
+
+            self.peer(topic.peer).topics.pop(topic.id, None)
+
+        self._save_cache()
+        self._signal()
+
+    #
+    # Groups.
+    #
+
+    def group_create(self, name="", members=()):
+        """
+        Set up a group we own and return it. The members are device ids;
+        the roster goes out to each of them, and a member that is around
+        takes it, learns the group and acks it.
+        """
+
+        name = self._check_group_name(name)
+        ids = set()
+
+        for id in members:
+            self._check_peer(id)
+            ids.add(id)
+
+        grp = Group(self, self.spi, self._new_group_id(), serial=1,
+            name=name, state="open", members=ids | {self.spi})
+
+        self.groups[grp.key] = grp
+
+        for id in sorted(ids):
+            self._emit("on_member_join", grp, self.peer(id))
+
+        self._queue_roster(grp)
+        self._save_cache()
+        self._signal()
+
+        return grp
+
+    def group_edit(self, group, name=None, members=None, add=None,
+        remove=None, end=False):
+        """
+        Change a group we own: its name, its whole roster, or single
+        members in and out, and end it when end is true. The new serial
+        goes to everyone who is in it now and to anyone it just removed,
+        so nobody keeps writing into a group that changed under them.
+        """
+
+        if not group.owned:
+            raise GospelError("%s belongs to %02x" % (group.where,
+                group.owner))
+
+        if group.state != "open":
+            raise GospelError("%s is %s" % (group.where, group.state))
+
+        if name is not None:
+            name = self._check_group_name(name)
+
+        before = set(group.members)
+        was_name = group.name
+        gone = set()
+
+        if end:
+            gone = before
+            group.state = "ended"
+
+        else:
+            if members is not None:
+                for id in members:
+                    self._check_peer(id)
+                wanted = set(members) | {self.spi}
+                gone |= before - wanted
+                group.members = wanted
+
+            if add:
+                for id in add:
+                    self._check_peer(id)
+                group.members |= set(add) | {self.spi}
+
+            if remove:
+                for id in remove:
+                    self._check_peer(id)
+                gone |= group.members & set(remove)
+                group.members -= set(remove)
+
+            if name is not None:
+                group.name = name
+
+            gone -= group.members
+
+        group.serial += 1
+
+        if end:
+            self._drop_copies(group, before)
+        else:
+            self._drop_copies(group, gone)
+
+        self._queue_roster(group, also=gone)
+
+        if not end:
+            for id in sorted(gone):
+                self._emit("on_member_leave", group, self.peer(id))
+            for id in sorted(group.members - before):
+                self._emit("on_member_join", group, self.peer(id))
+            if name is not None and group.name != was_name:
+                self._emit("on_name_change", group, group.name)
+
+        if end:
+            self._emit("on_group_state", group)
+
+        self._save_cache()
+        self._signal()
+
+    def group_leave(self, group):
+        """
+        Leave a group we are a member of: the owner hears about it and
+        sends the others a new roster, our copies wait nowhere.
+        """
+
+        if group.state != "open":
+            raise GospelError("%s is %s" % (group.where, group.state))
+
+        group.state = "left"
+
+        self._drop_copies(group, group.members)
+
+        held = _Held(self._new_ref(None), "")
+        held.group = _GTag("leave", group.owner, group.id, group.serial)
+        held.since = _ms()
+
+        target = self.peer(group.owner)
+        target.outbox.append(held)
+
+        if target.tunnel is not None:
+            target.tunnel._queue(held)
+
+        self._save_cache()
+        self._signal()
+        self._emit("on_group_state", group)
+
+    def group(self, owner, id):
+        """The Group with this owner and id, None if we know no such group."""
+
+        return self.groups.get((owner, id))
 
     def set_avatar(self, image=None):
         """
@@ -2829,9 +3806,8 @@ class GospelChat:
         self.avatar_serial += 1
 
         for target in self.peers.values():
-            for tunnel in (target.signal_tunnel, target.group_tunnel):
-                if tunnel is not None:
-                    tunnel._avatar_push()
+            if target.tunnel is not None:
+                target.tunnel._avatar_push()
 
     @property
     def avatar(self):
@@ -2841,44 +3817,6 @@ class GospelChat:
             return None
 
         return self._avatar[DATA_HEAD.size:]
-
-    def join(self, group):
-        """
-        Join the group with the given 16 bit id, leaving the one we are in.
-        Joining 0 only leaves.
-        """
-
-        group &= 0xffff
-
-        if group == self.group:
-            return
-
-        self.leave()
-
-        if group == SIGNAL_GROUP:
-            return
-
-        self.group = group
-        self.discovery = _Liturgy(self, group, False)
-        self.discovery.configure()
-        self.discovery.poll_all()
-
-    def leave(self):
-        """Leave our group, dropping whatever waited for its members."""
-
-        if self.group == 0:
-            return
-
-        for target in self.peers.values():
-            if target.group_tunnel is not None:
-                target.group_tunnel.close()
-            target.member = False
-
-        if self.discovery is not None:
-            self.discovery.close()
-            self.discovery = None
-
-        self.group = 0
 
     def open(self, peer):
         """Say a chat is open, so we keep signaling its peer while it is."""
@@ -2894,30 +3832,59 @@ class GospelChat:
         self.peer(peer).opened = False
         self._signal()
 
-    def typing(self, on, peer=None):
-        """Tell a peer, or the whole group, that we are typing."""
+    def typing(self, on, target=None):
+        """
+        Say we are typing, in the chat with the given device, in a Topic,
+        or in a Group; no target stops typing everywhere at once. Only the
+        owner and the members of a group learn that we type in it.
+        """
 
-        if peer is None:
-            self.group_typing = bool(on)
+        if target is None:
+            self._typing_ctx = None
+
+            for other in self.peers.values():
+                other.typing_out = False
+                other.typed_topic = 0
+
             return
 
-        self._check_peer(peer)
-        self.peer(peer).typing_out = bool(on)
+        if isinstance(target, Group) or (isinstance(target, Topic)
+            and target.group is not None):
+            grp = target if isinstance(target, Group) else target.group
+
+            if on and grp.state == "open":
+                self._typing_ctx = (grp, 0 if isinstance(target, Group)
+                    else target.id)
+            else:
+                self._typing_ctx = None
+
+            return
+
+        if isinstance(target, Topic):
+            self._check_peer(target.peer)
+            peer = self.peer(target.peer)
+            peer.typing_out = bool(on)
+            peer.typed_topic = target.id if on else 0
+            return
+
+        self._check_peer(target)
+        peer = self.peer(target)
+        peer.typing_out = bool(on)
+        peer.typed_topic = 0
 
     def outbox(self, peer):
         """The messages we still hold for a peer, oldest first."""
 
         self._check_peer(peer)
 
-        return [self._message_of(h, peer, None)
-            for h in self.peer(peer).outbox]
+        return [self._message_of(h, peer) for h in self.peer(peer).outbox]
 
     def forget(self, peer):
         """Drop everything we still hold for a peer."""
 
         self._check_peer(peer)
         target = self.peer(peer)
-        tunnel = target.signal_tunnel
+        tunnel = target.tunnel
 
         for held in list(target.outbox):
             if tunnel is not None and held in tunnel.sendq:
@@ -2925,6 +3892,8 @@ class GospelChat:
             if tunnel is not None and tunnel.xfer is not None and \
                 tunnel.xfer.held is held:
                 tunnel.xfer = None
+            if held.tally is not None:
+                self._tally_update(held.tally, 0)
             target.outbox.remove(held)
 
     def peer(self, id):
@@ -2938,32 +3907,22 @@ class GospelChat:
         return self.peers[id]
 
     def roster(self):
-        """Peers worth showing: around, in our group, or with history."""
+        """Peers worth showing: around, in a group of ours, or with history."""
 
         return [p for p in sorted(self.peers.values(), key=lambda x: x.id)
             if p.present or p.member or p.active or p.outbox]
-
-    def members(self):
-        """The peers in the group we joined."""
-
-        return [p for p in self.roster() if p.member]
 
     def tunnel_online(self, peer):
         """True if a live tunnel reaches this peer right now."""
 
         target = self.peer(peer)
 
-        for tunnel in (target.signal_tunnel, target.group_tunnel):
-            if tunnel is not None and tunnel.alive:
-                return True
-
-        return False
+        return target.tunnel is not None and target.tunnel.alive
 
     def link(self, peer):
         """How we reach a peer: 'none', 'connecting', 'relay' or 'p2p'."""
 
-        target = self.peer(peer)
-        tunnel = target.signal_tunnel or target.group_tunnel
+        tunnel = self.peer(peer).tunnel
 
         if tunnel is None:
             return "none"
@@ -2978,13 +3937,13 @@ class GospelChat:
         return {
             "id": "%02x" % self.spi,
             "nickname": self.nickname,
-            "group": "%04x" % self.group if self.group else None,
+            "groups": [g.where for g in self.groups.values()
+                if g.state == "open"],
             "cathedral": self.cathedrals[0] if self.cathedrals else None,
             "liturgy": self.signaling is not None and self.signaling.alive,
             "liturgy_group": "%04x" % self.config.group if self.presence
                 else None,
             "present": sum(1 for p in self.peers.values() if p.present),
-            "members": sum(1 for p in self.peers.values() if p.member),
             "held": sum(len(p.outbox) for p in self.peers.values()),
             "callable": sorted("%02x" % p for p in self.callable),
             "call": None if self.active_call is None else {
@@ -3012,8 +3971,7 @@ class GospelChat:
 
         now = _ms()
 
-        for lit in (self.signaling, self.discovery, self.presence,
-            self.call_signaling):
+        for lit in (self.signaling, self.presence, self.call_signaling):
             if lit is None:
                 continue
 
@@ -3034,13 +3992,9 @@ class GospelChat:
             if target.present and now - target.pushed >= PRESENT_EXPIRE:
                 target.present = False
 
-            self._tunnel_check(target, SIGNAL_GROUP)
+            self._tunnel_check(target)
 
-            if self.group != 0:
-                self._tunnel_check(target, self.group)
-
-        if self.discovery is not None:
-            self._group_notify(now)
+        self._group_copies(now)
 
         self._tallies_report()
         self._signal()
@@ -3118,11 +4072,8 @@ class GospelChat:
             self.call_signaling = None
 
         for target in list(self.peers.values()):
-            for tunnel in (target.signal_tunnel, target.group_tunnel):
-                if tunnel is not None:
-                    tunnel.close()
-
-        self.leave()
+            if target.tunnel is not None:
+                target.tunnel.close()
 
         if self.signaling is not None:
             self.signaling.close()
@@ -3173,13 +4124,28 @@ class GospelChat:
     def on_name(self, peer):
         pass
 
-    def on_typing(self, peer, typing):
+    def on_typing(self, peer, typing, where):
         pass
 
-    def on_joined(self, peer):
+    def on_topic_create(self, topic):
         pass
 
-    def on_left(self, peer):
+    def on_topic_delete(self, topic):
+        pass
+
+    def on_roster(self, group):
+        pass
+
+    def on_name_change(self, group, name):
+        pass
+
+    def on_member_join(self, group, peer):
+        pass
+
+    def on_member_leave(self, group, peer):
+        pass
+
+    def on_group_state(self, group):
         pass
 
     def on_offline(self):
@@ -3344,8 +4310,6 @@ class GospelChat:
 
             if lit is self.signaling:
                 self._present(peers)
-            elif lit is self.discovery:
-                self._members(peers)
             elif lit is self.call_signaling:
                 self._call_push(peers)
             elif lit is self.presence:
@@ -3431,32 +4395,243 @@ class GospelChat:
                 target.present = True
                 self._emit("on_peer", target)
 
-    def _members(self, peers):
-        """Whoever the liturgy of the group we joined lists."""
+    #
+    # Groups: rosters in, rosters out, and what a roster means.
+    #
 
-        for id in range(1, PEERS_PER_FLOCK):
-            if id == self.spi:
+    def _group_check(self, sender, owner, gid, serial):
+        """
+        What to do with a frame that came in for a group: store it, drop it
+        without saying so, or hold it until the roster with its serial
+        reaches us. The owner counts as a member, like Vigil's does.
+        """
+
+        grp = self.groups.get((owner, gid))
+
+        if grp is None:
+            return "hold"
+
+        if grp.state != "open":
+            return "drop"
+
+        if serial > grp.serial:
+            return "hold"
+
+        if sender == owner or sender in grp.members:
+            return "store"
+
+        return "drop"
+
+    def _apply_roster(self, owner, gid, serial, state, bits, name, msgid,
+        tunnel):
+        """
+        A roster arrived from the owner of a group. Take it, tell the
+        application what changed, and settle whatever its serial covers.
+        """
+
+        key = (owner, gid)
+        grp = self.groups.get(key)
+        members = _roster_members(bits)
+
+        tunnel.peer.active = _ms()
+
+        if grp is not None and serial <= grp.serial:
+            tunnel.send_ack(msgid)
+            return
+
+        if grp is not None and grp.state in ("left", "ended"):
+            tunnel.send_ack(msgid)
+            return
+
+        ours = state == GROUP_OPEN and self.spi in members
+
+        if state == GROUP_ENDED:
+            state_str = "ended"
+        elif not ours:
+            state_str = "removed"
+        else:
+            state_str = "open"
+
+        if grp is None and state_str != "open":
+            tunnel.send_ack(msgid)
+            return
+
+        before = set(grp.members) if grp is not None else set()
+        old_name = grp.name if grp is not None else None
+        first = grp is None or grp.state == "removed"
+
+        if grp is None:
+            grp = Group(self, owner, gid)
+            self.groups[key] = grp
+
+        grp.serial = serial
+        grp.name = name
+        grp.state = state_str
+        grp.members = members
+
+        self._emit("on_roster", grp)
+
+        if not first:
+            for peer_id in sorted(members - before):
+                if peer_id != self.spi:
+                    self._emit("on_member_join", grp, self.peer(peer_id))
+            for peer_id in sorted(before - members):
+                if peer_id != self.spi:
+                    self._emit("on_member_leave", grp, self.peer(peer_id))
+            if name != old_name:
+                self._emit("on_name_change", grp, name)
+
+        if first and state_str == "open":
+            self._emit("on_group_state", grp)
+
+        if state_str != "open":
+            self._drop_copies(grp, before | members)
+            self._emit("on_group_state", grp)
+        else:
+            self._drop_copies(grp, before - members)
+
+        self._save_cache()
+        tunnel.send_ack(msgid)
+        self._check_held(grp)
+
+    def _check_held(self, grp):
+        """A roster moved, so look at what was waiting for one."""
+
+        for target in self.peers.values():
+            if target.tunnel is None:
                 continue
+            for slot in target.tunnel.seen:
+                if slot.msgid != 0 and slot.hold is not None and \
+                    slot.hold[1][:2] == grp.key:
+                    target.tunnel._check_hold(slot)
 
-            state = bool(peers[id])
+    def _member_left(self, member, gid, msgid, tunnel):
+        """One of our groups lost a member, its roster moves to the next."""
+
+        grp = self.groups.get((self.spi, gid))
+
+        tunnel.peer.active = _ms()
+
+        if grp is None or not grp.owned or grp.state != "open":
+            tunnel.send_ack(msgid)
+            return
+
+        if member not in grp.members:
+            tunnel.send_ack(msgid)
+            return
+
+        grp.members.discard(member)
+        grp.serial += 1
+
+        self._drop_copies(grp, {member})
+        self._queue_roster(grp)
+        self._save_cache()
+        self._signal()
+
+        tunnel.send_ack(msgid)
+        self._emit("on_member_leave", grp, self.peer(member))
+
+    def _drop_copies(self, grp, ids):
+        """Stop holding group copies for these members, they will not ack."""
+
+        for id in ids:
             target = self.peers.get(id)
 
             if target is None:
-                if not state:
-                    continue
-                target = self.peer(id)
-
-            if state == target.member:
                 continue
 
-            target.member = state
+            for held in list(target.outbox):
+                if held.group is None or held.group.id != grp.id or \
+                    held.group.owner != grp.owner:
+                    continue
 
-            if state:
-                self._emit("on_joined", target)
-            else:
-                if target.group_tunnel is not None:
-                    target.group_tunnel.close()
-                self._emit("on_left", target)
+                if target.tunnel is not None:
+                    if held in target.tunnel.sendq:
+                        target.tunnel.sendq.remove(held)
+                    if target.tunnel.xfer is not None and \
+                        target.tunnel.xfer.held is held:
+                        target.tunnel.xfer = None
+
+                target.outbox.remove(held)
+
+                if held.tally is not None:
+                    self._tally_update(held.tally, 0)
+
+    def _topic_set(self, peer, gtag, tid, color, name):
+        """A topic was set up in a chat or a group, take it in and say so."""
+
+        grp = self.groups.get(gtag[:2]) if gtag is not None else None
+
+        if grp is not None:
+            topic = grp.topics.get(tid)
+            if topic is None:
+                topic = Topic(self, tid, name, color, group=grp)
+                grp.topics[tid] = topic
+            topic.name, topic.color = name, color
+        else:
+            topic = peer.topics.get(tid)
+            if topic is None:
+                topic = Topic(self, tid, name, color, peer=peer.id)
+                peer.topics[tid] = topic
+            topic.name, topic.color = name, color
+
+        self._save_cache()
+        self._emit("on_topic_create", topic)
+
+    def _topic_remove(self, peer, gtag, tid):
+        """A topic is gone, whatever waits under it is out of reach now."""
+
+        grp = self.groups.get(gtag[:2]) if gtag is not None else None
+        known = grp.topics if grp is not None else peer.topics
+        topic = known.get(tid)
+
+        if topic is None:
+            topic = Topic(self, tid, peer=None if grp is not None
+                else peer.id, group=grp)
+
+        known.pop(tid, None)
+
+        self._save_cache()
+        self._emit("on_topic_delete", topic)
+
+    def _typing_state(self, peer):
+        """What our heartbeats say about typing, for this peer's tunnel."""
+
+        target = self.peers.get(peer)
+        typed = target is not None and target.typing_out
+        owner = group = 0
+        topic = target.typed_topic if typed and target else 0
+
+        if self._typing_ctx is not None:
+            grp, tid = self._typing_ctx
+
+            if peer == grp.owner or peer in grp.members:
+                owner, group, topic = grp.owner, grp.id, tid
+
+        return (typed, owner, group, topic)
+
+    def _typing_seen(self, peer, typing, owner, group, topic):
+        """Whether a peer is typing for us to see, and where it types."""
+
+        where = None
+
+        if group != 0:
+            grp = self.groups.get((owner, group))
+
+            if grp is None:
+                return (typing, None)
+
+            if peer.id != owner and peer.id not in grp.members:
+                return (typing, None)
+
+            where = grp.topics.get(topic) if topic != 0 else grp
+
+            return (True, where)
+
+        if typing and topic != 0:
+            where = peer.topics.get(topic)
+
+        return (typing, where)
 
     #
     # Outboxes, tunnels and signaling.
@@ -3524,6 +4699,42 @@ class GospelChat:
 
         return self._refs
 
+    @staticmethod
+    def _new_group_id():
+        """A random 64-bit id for a group, never zero."""
+
+        while True:
+            id = struct.unpack("!Q", os.urandom(8))[0]
+
+            if id != 0:
+                return id
+
+    @staticmethod
+    def _new_topic_id():
+        """A random 64-bit id for a topic, never zero."""
+
+        return GospelChat._new_group_id()
+
+    @staticmethod
+    def _check_group_name(name):
+        if not isinstance(name, str):
+            raise GospelError("a group name is text")
+
+        raw = _normalize(name.encode("utf-8"))
+
+        if len(raw) > GROUP_NAME_MAX:
+            raise GospelError("a group name is at most %d bytes"
+                % GROUP_NAME_MAX)
+
+        return raw.decode("utf-8")
+
+    @staticmethod
+    def _topic_of(topic):
+        if topic is None or isinstance(topic, Topic):
+            return topic
+
+        raise GospelError("a message in a topic needs that Topic")
+
     def _signal_want(self, target):
         """Do we want the cathedral to tell this peer we are around?"""
 
@@ -3533,7 +4744,7 @@ class GospelChat:
         if self.signal_all:
             return 1
 
-        if target.outbox:
+        if self._outbox_signal(target):
             return 1
 
         if target.opened:
@@ -3542,12 +4753,40 @@ class GospelChat:
         if target.active and _ms() - target.active < TUNNEL_IDLE:
             return 1
 
-        tunnel = target.signal_tunnel
+        tunnel = target.tunnel
 
         if target.present and (tunnel is None or not tunnel.alive):
             return 1
 
         return 0
+
+    def _outbox_signal(self, target):
+        """
+        Whether what we hold for this peer wants it signaled now. Plain
+        messages do until they are acked; group copies ask again with a
+        backoff, so a member that has been away for hours is not woken
+        every minute for what it can miss anyway.
+        """
+
+        tunnel = target.tunnel
+
+        if target.outbox and tunnel is not None and tunnel.alive:
+            return 1
+
+        for held in target.outbox:
+            if held.group is None:
+                return 1
+
+            if _ms() < held.signal:
+                return 1
+
+            if _ms() >= held.retry:
+                held.backoff = min(held.backoff * 2, GROUP_RETRY_MAX)
+                held.signal = _ms() + GROUP_RETRY_WINDOW
+                held.retry = _ms() + held.backoff
+                return 1
+
+        return False
 
     def _busy(self):
         """Whether data or a call is on its way to or from one of our peers."""
@@ -3556,15 +4795,16 @@ class GospelChat:
             return True
 
         for target in self.peers.values():
-            for tunnel in (target.signal_tunnel, target.group_tunnel):
-                if tunnel is None:
-                    continue
+            tunnel = target.tunnel
 
-                if tunnel.rxfer is not None:
-                    return True
+            if tunnel is None:
+                continue
 
-                if tunnel.xfer is not None and not tunnel.xfer.done:
-                    return True
+            if tunnel.rxfer is not None:
+                return True
+
+            if tunnel.xfer is not None and not tunnel.xfer.done:
+                return True
 
         return False
 
@@ -3583,18 +4823,13 @@ class GospelChat:
 
         self.signaling.signal(want)
 
-    def _tunnel_check(self, target, group):
+    def _tunnel_check(self, target):
         """Have a tunnel with this peer if we should, and look after it."""
 
-        is_group = group != SIGNAL_GROUP
-        current = target.group_tunnel if is_group else target.signal_tunnel
-        want = target.member if is_group else target.present
+        current = target.tunnel
+        want = target.present
 
-        if is_group:
-            if self.discovery is not None and self.discovery.last == 0 and \
-                current is not None and not current.alive:
-                want = False
-        elif current is not None and current.alive and \
+        if current is not None and current.alive and \
             self._signal_want(target):
             want = True
 
@@ -3604,13 +4839,10 @@ class GospelChat:
             return
 
         if current is None:
-            current = _Tunnel(self, target, group)
+            current = _Tunnel(self, target)
             current.configure()
 
         current.manage()
-
-    def _group_notify(self, now):
-        self.discovery.poll_all()
 
     def _cathedral_pick(self, cathedral):
         """Move a context to another cathedral, from the ones we know of."""
@@ -3732,7 +4964,7 @@ class GospelChat:
         self._emit("on_call_end", call, call.reason)
 
     #
-    # Tallies.
+    # Tallies and the copies behind them.
     #
 
     def _tally_update(self, tally, acked):
@@ -3758,14 +4990,115 @@ class GospelChat:
             self._emit("on_group_delivered", tally.ref, tally.group,
                 tally.acked, tally.pending)
 
+    def _group_copies(self, now):
+        """
+        Look after what we hold for members: give up on a copy after three
+        days, and let an owner push a roster again to a member that missed
+        one for that long.
+        """
+
+        for target in list(self.peers.values()):
+            tunnel = target.tunnel
+
+            for held in list(target.outbox):
+                if held.group is None or now - held.since < GROUP_GIVEUP:
+                    continue
+
+                if tunnel is not None:
+                    if held in tunnel.sendq:
+                        tunnel.sendq.remove(held)
+                    if tunnel.xfer is not None and tunnel.xfer.held is held:
+                        tunnel.xfer = None
+
+                target.outbox.remove(held)
+
+                if held.tally is not None:
+                    self._tally_update(held.tally, 0)
+                    continue
+
+                grp = self.groups.get((held.group.owner, held.group.id))
+
+                if grp is not None and grp.owned and held.group.kind in (
+                    "roster", "topic"):
+                    grp.stale.add(target.id)
+
+        for grp in self.groups.values():
+            if not grp.owned or grp.state != "open" or not grp.stale:
+                continue
+
+            for id in sorted(grp.stale):
+                target = self.peers.get(id)
+
+                if target is None or not (target.present or
+                    (target.tunnel is not None and target.tunnel.alive)):
+                    continue
+
+                grp.stale.discard(id)
+                self._queue_roster(grp, only={id})
+
+                for topic in grp.topics.values():
+                    self._queue_topic(grp, topic, only={id})
+
+    def _queue_roster(self, grp, also=(), only=None):
+        """One roster copy for every member we should keep up to date."""
+
+        state = GROUP_ENDED if grp.state == "ended" else GROUP_OPEN
+
+        targets = (grp.members | set(also)) - {self.spi} if only is None \
+            else set(only) - {self.spi}
+
+        for id in sorted(targets):
+            target = self.peer(id)
+            held = _Held(self._new_ref(None), grp.name)
+            held.group = _GTag("roster", grp.owner, grp.id, grp.serial,
+                state, _roster_bits(grp.members))
+            held.since = _ms()
+            held.signal = _ms() + GROUP_RETRY_EAGER
+            held.backoff = GROUP_RETRY_START
+            held.retry = held.signal + held.backoff
+
+            target.outbox.append(held)
+
+            if target.tunnel is not None:
+                target.tunnel._queue(held)
+
+    def _queue_topic(self, grp, topic, remove=False, only=None):
+        """One topic copy per member, the same framing as a group message."""
+
+        targets = grp.others if only is None else \
+            sorted(set(only) & grp.members - {self.spi})
+
+        for id in targets:
+            target = self.peer(id)
+            held = _Held(self._new_ref(None), "" if remove else topic.name)
+            held.topic = (1, topic.id, 0 if remove else topic.color)
+            held.group = _GTag("topic", grp.owner, grp.id, grp.serial)
+            held.since = _ms()
+            held.signal = _ms() + GROUP_RETRY_EAGER
+            held.backoff = GROUP_RETRY_START
+            held.retry = held.signal + held.backoff
+
+            target.outbox.append(held)
+
+            if target.tunnel is not None:
+                target.tunnel._queue(held)
+
     #
     # Messages on their way to the caller.
     #
 
-    def _message_of(self, held, peer, group):
-        msg = Message(held.text, peer=peer,
-            group=held.group if group is None else group, ref=held.ref,
-            quote=held.quote, author=self.spi)
+    def _message_of(self, held, peer):
+        msg = Message(held.text, peer=peer, ref=held.ref, quote=held.quote,
+            author=self.spi)
+
+        if held.group is not None:
+            msg.group = self.groups.get((held.group.owner, held.group.id))
+
+        if held.topic is not None and held.topic[1] != 0 and \
+            msg.group is None:
+            msg.topic = self.peers.get(peer).topics.get(held.topic[1]) \
+                if peer in self.peers else None
+
         msg.id = held.msgid
         msg.delivered = held.delivered
         msg.name = held.name
@@ -3781,7 +5114,7 @@ class GospelChat:
             return to
 
         if isinstance(to, Message):
-            return Quote(0 if to.author == self.spi else to.peer, to.hash)
+            return Quote(0 if to.author == self.spi else to.author, to.hash)
 
         raise GospelError("a reply needs the Message or Quote it answers")
 
@@ -3912,6 +5245,90 @@ class GospelChat:
 
         return (socket.inet_ntoa(struct.pack("=I", ip & 0xffffffff)),
             socket.ntohs(port))
+
+    #
+    # The roster cache, the one thing this module keeps between runs. A
+    # device's groups go into a file of their own under the state dir so
+    # two chats in one process do not trample each other.
+    #
+
+    def _load_cache(self):
+        """Take back the groups and topics we knew, rosters are not asked
+        for again, a member that lost one is lost to its group."""
+
+        try:
+            with open(self.roster_cache, "rb") as f:
+                data = json.loads(f.read().decode("utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            raise GospelError("%s is not a roster cache: %s" % (
+                self.roster_cache, e))
+
+        for entry in data.get("groups", []):
+            grp = Group(self, int(entry["owner"], 16), int(entry["id"], 16),
+                serial=entry["serial"], name=entry.get("name", ""),
+                state=entry.get("state", "open"),
+                members=set(int(m, 16) for m in entry.get("members", [])))
+
+            for t in entry.get("topics", []):
+                topic = Topic(self, int(t["id"], 16), t.get("name", ""),
+                    int(t.get("color", "0"), 16), group=grp)
+                grp.topics[topic.id] = topic
+
+            grp.stale = set(int(s, 16) for s in entry.get("stale", []))
+            self.groups[grp.key] = grp
+
+        for key, topics in data.get("peer_topics", {}).items():
+            target = self.peer(int(key, 16))
+
+            for t in topics:
+                topic = Topic(self, int(t["id"], 16), t.get("name", ""),
+                    int(t.get("color", "0"), 16), peer=target.id)
+                target.topics[topic.id] = topic
+
+    def _save_cache(self):
+        """Write the cache under a name and move it in, never half a file."""
+
+        if not self.roster_cache:
+            return
+
+        groups = []
+
+        for grp in self.groups.values():
+            groups.append({
+                "owner": "%02x" % grp.owner,
+                "id": "%016x" % grp.id,
+                "serial": grp.serial,
+                "state": grp.state,
+                "name": grp.name,
+                "members": sorted("%02x" % m for m in grp.members),
+                "topics": [{"id": "%016x" % t.id, "name": t.name,
+                    "color": "%06x" % t.color} for t in grp.topics.values()],
+                "stale": sorted("%02x" % s for s in grp.stale),
+            })
+
+        peers = {}
+
+        for target in self.peers.values():
+            if not target.topics:
+                continue
+            peers["%02x" % target.id] = [{"id": "%016x" % t.id,
+                "name": t.name, "color": "%06x" % t.color}
+                for t in target.topics.values()]
+
+        tmp = self.roster_cache + ".tmp"
+        data = json.dumps({"groups": groups, "peer_topics": peers})
+
+        try:
+            os.makedirs(os.path.dirname(self.roster_cache), exist_ok=True)
+
+            with open(tmp, "wb") as f:
+                f.write(data.encode("utf-8"))
+
+            os.replace(tmp, self.roster_cache)
+        except OSError as e:
+            raise GospelError("cannot write the roster cache: %s" % e)
 
     #
     # libkyrka calls that are allowed to say no.

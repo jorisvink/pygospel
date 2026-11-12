@@ -114,8 +114,8 @@ HELP = """\
   /idle <mins>    how long a session waits between messages
   /ask            ask about each command again, after a yes to all
   /peers          who the flock has told us is around
-  /join <group>   join a group, in a one-to-one chat
-  /leave          leave the group, in a one-to-one chat"""
+  /groups         the groups we are in, by owner and id
+  /leave <group>  leave a group, by the id /groups shows"""
 
 
 def log(text):
@@ -267,8 +267,9 @@ class Agent:
         self.opts = opts
         self.key = key
         self.in_group = key[0] == "g"
-        self.group = int(key[1:], 16) if self.in_group else None
+        self.group = key if self.in_group else None
         self.peer = None if self.in_group else int(key[1:], 16)
+        self.target = None
         self.session = "gospel-%02x-%s" % (chat.spi, key)
 
         self.proc = None
@@ -322,8 +323,8 @@ class Agent:
         log("%s: agent started, session %s" % (self.key, self.session))
 
     def brief(self):
-        who = ("the devices of group %04x" % self.group if self.in_group
-            else "device %02x" % self.peer)
+        who = ("the devices of the group known as %s" % self.group
+            if self.in_group else "device %02x" % self.peer)
 
         text = ("You are one peer in a Vigil chat: device %02x on this "
             "machine, talking to %s. Every user message is text somebody "
@@ -336,8 +337,8 @@ class Agent:
             "own in your reply." % (self.chat.spi, who, self.opts.dir))
 
         if self.in_group:
-            text += (" Each message arrives prefixed with the device and "
-                "group that wrote it, as 02@0007: ...")
+            text += (" Each message from the group arrives prefixed with "
+                "the device that wrote it, as 02: ...")
 
         return text
 
@@ -414,6 +415,7 @@ class Agent:
 
         self.last = msg
         self.running = msg
+        self.target = msg.topic or msg.group or msg.peer
         self.answer = None
         self.ticks = 0
         self.told = time.monotonic()
@@ -497,7 +499,7 @@ class Agent:
         if not self.in_group:
             return msg.text
 
-        return "%s: %s" % (msg.where, msg.text)
+        return "%02x: %s" % (msg.author, msg.text)
 
     def speak_text(self, text):
         """Part of the answer, if the turn it belongs to came from a call."""
@@ -515,7 +517,7 @@ class Agent:
 
     def typing(self, on):
         try:
-            self.chat.typing(on, self.peer)
+            self.chat.typing(on, self.target or self.peer)
         except pygospel.GospelError:
             pass
 
@@ -550,8 +552,10 @@ class Agent:
                 log(piece)
             return
 
-        if msg.group is not None and msg.group != self.chat.group:
-            log("%s: not sending, we left that group" % msg.where)
+        if msg.group is not None and (msg.group.state != "open" or
+            msg.group.where != self.group):
+            log("%s: not sending, that group is not ours to answer"
+                % msg.where)
             return
 
         if msg.group is not None and self.unsent:
@@ -570,29 +574,26 @@ class Agent:
     def send_pieces(self, msg, pieces, quoted):
         for n, piece in enumerate(pieces):
             try:
-                if msg.group is None:
-                    if n or not quoted:
-                        self.chat.send(msg.peer, piece)
-                    else:
-                        self.chat.reply(msg.peer, piece, msg)
-                elif n or not quoted:
-                    self.chat.send_group(piece)
+                target = msg.topic or msg.group or msg.peer
+
+                if n or not quoted:
+                    self.chat.send(target, piece)
                 else:
-                    self.chat.reply_group(piece, msg)
+                    self.chat.reply(target, piece, msg)
             except pygospel.GospelError as e:
                 raise Unsent(n, e)
 
     def flush(self, now):
         """
-        Try again what a group had nobody around for. A group keeps nothing
-        for a member that left its liturgy, so an answer waits here instead.
+        Try again what a group would not take. A frozen group never will,
+        anything else the outbox now keeps for us until it can.
         """
 
         while self.unsent:
             entry = self.unsent[0]
             msg, pieces, quoted, since = entry
 
-            if now - since > UNSENT_MAX or msg.group != self.chat.group:
+            if now - since > UNSENT_MAX or msg.group.state != "open":
                 log("%s: gave up on sending %d message%s" % (msg.where,
                     len(pieces), "" if len(pieces) == 1 else "s"))
                 self.unsent.pop(0)
@@ -652,10 +653,7 @@ class Agent:
             return
 
         try:
-            if msg.group is None:
-                self.chat.send_image(msg.peer, full)
-            else:
-                self.chat.send_group_image(full)
+            self.chat.send_image(msg.topic or msg.group or msg.peer, full)
         except pygospel.GospelError as e:
             self.tell(msg, "cannot send %s: %s" % (path, e))
 
@@ -1686,7 +1684,7 @@ class Renderer(Worker):
 
     def typing(self, msg, on):
         try:
-            self.chat.typing(on, msg.peer if msg.group is None else None)
+            self.chat.typing(on, msg.topic or msg.group or msg.peer)
         except pygospel.GospelError:
             pass
 
@@ -2092,7 +2090,7 @@ class Voice:
 class AgentChat(pygospel.GospelChat):
     """A gospel chat whose replies come from agent sessions."""
 
-    CHAT_COMMANDS = ("/help", "/peers", "/join", "/leave")
+    CHAT_COMMANDS = ("/help", "/peers", "/groups", "/leave")
 
     def __init__(self, config, nickname, opts):
         self.opts = opts
@@ -2111,7 +2109,7 @@ class AgentChat(pygospel.GospelChat):
         if opts.render:
             self.renders = Renderer(self, shlex.split(opts.render))
 
-        super().__init__(config, nickname=nickname, group=opts.group,
+        super().__init__(config, nickname=nickname,
             signal_all=opts.signal_all, take_data=True,
             discoverable=opts.liturgy is not None,
             take_calls=bool(opts.hear))
@@ -2212,13 +2210,13 @@ class AgentChat(pygospel.GospelChat):
 
         log("%s sent a voice message of %d bytes" % (msg.where,
             len(msg.data)))
-        self.typing(True, msg.peer if msg.group is None else None)
+        self.typing(True, msg.topic or msg.group or msg.peer)
         self.voices.add(msg)
 
     def heard(self, msg, text, error):
         """What the transcriber made of a voice message."""
 
-        self.typing(False, msg.peer if msg.group is None else None)
+        self.typing(False, msg.topic or msg.group or msg.peer)
 
         if error is not None:
             log("%s: no transcript: %s" % (msg.where, error))
@@ -2254,8 +2252,9 @@ class AgentChat(pygospel.GospelChat):
     def rendered(self, msg, path, error):
         """Send what the renderer drew to wherever it was asked for."""
 
-        if msg.group is not None and msg.group != self.group:
-            log("%s: not sending an image, we left that group" % msg.where)
+        if msg.group is not None and msg.group.state != "open":
+            log("%s: not sending an image, that group is %s" % (msg.where,
+                msg.group.state))
             return
 
         if error is not None:
@@ -2264,10 +2263,7 @@ class AgentChat(pygospel.GospelChat):
             return
 
         try:
-            if msg.group is None:
-                self.send_image(msg.peer, path)
-            else:
-                self.send_group_image(path)
+            self.send_image(msg.topic or msg.group or msg.peer, path)
         except (pygospel.GospelError, OSError) as e:
             log("%s: cannot send an image: %s" % (msg.where, e))
             self.say(msg, "I could not send that image: %s" % e)
@@ -2295,9 +2291,9 @@ class AgentChat(pygospel.GospelChat):
 
     def chat_command(self, msg, head, rest):
         """
-        What the bridge itself does, rather than any one agent. Joining and
-        leaving a group is the bridge's own presence, so a peer can only ask
-        for it where nobody else is watching.
+        What the bridge itself does, rather than any one agent. Groups are
+        the bridge's own business, so a peer can only ask about them where
+        nobody else is watching.
         """
 
         if head == "/help":
@@ -2306,56 +2302,54 @@ class AgentChat(pygospel.GospelChat):
             self.say(msg, self.peer_list())
         elif msg.group is not None:
             self.say(msg, "say %s to me in a one-to-one chat" % head)
-        elif head == "/join":
-            self.pick_group(msg, rest)
+        elif head == "/groups":
+            self.say(msg, self.group_list())
         else:
-            self.leave()
-            self.say(msg, "no group, I am only in one-to-one chats")
+            self.leave_group(msg, rest)
 
-    def pick_group(self, msg, rest):
-        try:
-            group = int(rest, 16) & 0xffff
-        except ValueError:
-            self.say(msg, "/join wants a group id, like /join 0007")
-            return
+    def group_list(self):
+        """One line per group we know, open ones first."""
 
-        if group == 0:
-            self.leave()
-            self.say(msg, "left the group")
-            return
+        out = []
 
-        if group == self.group:
-            self.say(msg, "already in %04x" % group)
-            return
+        for grp in sorted(self.groups.values(), key=lambda g: g.where):
+            out.append("%s %s, %s, %d of them" % (grp.where, grp.state,
+                grp.name or "unnamed", len(grp.members) - 1))
 
-        self.join(group)
+        return "\n".join(out) if out else "no groups, only one-to-one chats"
 
-        here = len(self.members())
+    def leave_group(self, msg, rest):
+        wanted = rest.strip().lower()
 
-        log("joined group %04x" % group)
-        self.say(msg, "joined %04x%s" % (group, "" if not here
-            else ", %d of them are here" % here))
+        for grp in self.groups.values():
+            if wanted and grp.where != wanted:
+                continue
+
+            if grp.state == "open":
+                self.group_leave(grp)
+                log("left %s" % grp.where)
+                self.say(msg, "left %s" % grp.where)
+                return
+
+        self.say(msg, "I am not in %s" % (wanted or "any group"))
 
     def say(self, msg, text):
         """Send text back where a message came from, in pieces that fit."""
 
         for n, piece in enumerate(chunk(text, CHUNK)):
             try:
-                if msg.group is None:
-                    if n:
-                        self.send(msg.peer, piece)
-                    else:
-                        self.reply(msg.peer, piece, msg)
-                elif n:
-                    self.send_group(piece)
+                target = msg.topic or msg.group or msg.peer
+
+                if n:
+                    self.send(target, piece)
                 else:
-                    self.reply_group(piece, msg)
+                    self.reply(target, piece, msg)
             except pygospel.GospelError as e:
                 log("%s: cannot send: %s" % (msg.where, e))
                 return
 
     def peer_list(self):
-        out = ["group %04x" % self.group if self.group else "no group"]
+        out = [self.group_list().split("\n")[0]]
         seen = 0
 
         for peer in self.roster():
@@ -2389,7 +2383,7 @@ class AgentChat(pygospel.GospelChat):
         return msg.mentions_me or msg.text.startswith("/")
 
     def conversation_key(self, msg):
-        return ("g%04x" % msg.group) if msg.group is not None \
+        return msg.group.where if msg.group is not None \
             else ("p%02x" % msg.peer)
 
     def awaited(self, msg):
@@ -2446,11 +2440,14 @@ class AgentChat(pygospel.GospelChat):
     def on_name(self, peer):
         log("%02x now goes by %s" % (peer.id, peer.best_name))
 
-    def on_joined(self, peer):
-        log("%s joined %04x" % (peer.best_name, self.group))
+    def on_member_join(self, group, peer):
+        log("%s joined %s" % (peer.best_name, group.where))
 
-    def on_left(self, peer):
-        log("%s left %04x" % (peer.best_name, self.group))
+    def on_member_leave(self, group, peer):
+        log("%s left %s" % (peer.best_name, group.where))
+
+    def on_group_state(self, group):
+        log("%s is now %s" % (group.where, group.state))
 
     def on_offline(self):
         log("the cathedral stopped answering")
@@ -2481,8 +2478,6 @@ def main():
         help="the folder the agent works in")
     ap.add_argument("-a", "--allow", default="", type=parse_ids,
         help="device ids to answer, as 01,02, or all; empty answers nobody")
-    ap.add_argument("-g", "--group", type=lambda x: int(x, 16), default=0,
-        help="the group to join at start up, 0 for none")
     ap.add_argument("-l", "--liturgy", nargs="?", const="config",
         help="show up as a peer in this liturgy_group, in hex, or in the one "
         "from the configuration if none is given; turns off signaling the "
@@ -2564,8 +2559,8 @@ def main():
 
     log("gospel agent on %02x as %s in %s, %s answering %s" % (chat.spi,
         args.nickname or "*", args.dir, args.backend, who))
-    log("%s the flock's peer lists, group %s" % ("in" if args.signal_all
-        else "not in", "%04x" % chat.group if chat.group else "none"))
+    log("%s the flock's peer lists" % ("in" if args.signal_all
+        else "not in"))
 
     if chat.presence is not None:
         log("a peer in liturgy_group %04x" % config.group)

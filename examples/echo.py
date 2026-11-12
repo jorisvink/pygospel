@@ -38,10 +38,7 @@ class Echo(pygospel.GospelChat):
             return
 
         try:
-            if msg.group is None:
-                self.reply(msg.peer, reply, msg)
-            else:
-                self.reply_group(reply, msg)
+            self.reply(msg.topic or msg.group or msg.peer, reply, msg)
         except pygospel.GospelError:
             pass
 
@@ -53,11 +50,10 @@ def main():
     ap = argparse.ArgumentParser(description="a gospel echo bot")
     ap.add_argument("-c", "--config", required=True)
     ap.add_argument("-n", "--nickname", default="echo")
-    ap.add_argument("-g", "--group", type=lambda x: int(x, 16), default=0)
 
     args = ap.parse_args()
 
-    with Echo(args.config, nickname=args.nickname, group=args.group) as chat:
+    with Echo(args.config, nickname=args.nickname) as chat:
         print("echo on %02x, waiting" % chat.spi, flush=True)
         chat.run()
 

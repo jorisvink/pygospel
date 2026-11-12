@@ -15,6 +15,7 @@ context shows up here rather than in a running program.
 import os
 import sys
 import time
+import tempfile
 
 sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "src"))
@@ -62,6 +63,9 @@ def ok(what, condition):
 def main():
     print("libkyrka %s" % libkyrka.version())
 
+    # The roster cache belongs in a temp dir, this run reaches nothing.
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
+
     cfg = pygospel.GospelConfig.parse(CONFIG)
 
     check("spi", cfg.spi, 0x0c)
@@ -69,10 +73,10 @@ def main():
     check("mtu", cfg.mtu, pygospel.MTU_DEFAULT)
 
     chat = pygospel.GospelChat(CONFIG, nickname="smoker", p2p=False,
-        group=0x0001, signal_all=True)
+        signal_all=True)
 
-    # A signaling liturgy and a group liturgy, nothing more yet.
-    check("two contexts", len(chat._owners), 2)
+    # A signaling liturgy, nothing more yet.
+    check("one context", len(chat._owners), 1)
 
     msg = chat.send(0x0d, "blessed sanctum")
 
@@ -87,12 +91,11 @@ def main():
     check("not delivered", msg.delivered, False)
     ok("status works", chat.status()["id"] == "0c")
 
-    # A tunnel to a peer we never reach must not blow up either.
-    chat.join(0x0007)
+    # A group of one, whose roster waits for a peer we never reach.
+    grp = chat.group_create(name="smoke", members=[0x0d])
     chat.poll(0.05)
-    chat.send_group("anyone in this group") if chat.members() else None
-
-    chat.leave()
+    ok("the roster waits", len(chat.peer(0x0d).outbox) > 0)
+    grp.send("anyone in this group")
     chat.poll(0.05)
 
     chat.close()
@@ -100,7 +103,7 @@ def main():
     check("contexts gone", len(chat._owners), 0)
 
     # Turning p2p on must be fine too, there is just nothing to discover.
-    direct = pygospel.GospelChat(CONFIG, nickname="smoker", p2p=True, group=0)
+    direct = pygospel.GospelChat(CONFIG, nickname="smoker", p2p=True)
     direct.send(0x0d, "with p2p")
     direct.poll(0.05)
     ok("p2p chat sent", direct.tx > 0)

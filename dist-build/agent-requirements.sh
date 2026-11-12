@@ -76,6 +76,7 @@ cp tools/transcribe.py $TOOLDIR
 cp examples/agent.py $REQDIR
 
 mkdir -p $LIBDIR
+cp src/pygospel.py $LIBDIR
 cp build/host/libkyrka/obj/python/libkyrka.so $LIBDIR
 
 cat << EOF

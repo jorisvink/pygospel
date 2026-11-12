@@ -8,15 +8,16 @@ is `pygospel` on the path and in `import`, from a repository called
 vigil-python.
 
 It speaks gospel over sanctum tunnels, it is compatible with
-[Vigil](https://github.com/jorisvink/vigil) and with
-the [gospel](https://github.com/jorisvink/gospel) project. It does text both
-ways, sends images and can receive data, see [Images](#images) and
+[Vigil](https://github.com/jorisvink/vigil). It does text both ways, in
+one-to-one chats, [Topics](#topics) and roster [Group chats](#group-chats),
+sends images and can receive data, see [Images](#images) and
 [Receiving data](#receiving-data). It makes and takes voice calls, see
-[Calls](#calls). Unless you ask it to take data it never announces that it
-can, so a Vigil peer that has something for you sends you a message saying so
-instead, which is what Vigil already does for a peer that cannot take data.
-The other bit it will set is the signed-name bit, and only when it has a name
-that verifies, see [Signed names](#signed-names).
+[Calls](#calls). It announces replies, topics and groups always and data
+only when you ask it to take data, so a Vigil peer that has something for
+you sends you a message saying so instead, which is what Vigil already does
+for a peer that cannot take data. The other bit it will set is the
+signed-name bit, and only when it has a name that verifies, see
+[Signed names](#signed-names).
 
 ```python
 import pygospel
@@ -54,8 +55,8 @@ The two patches are what makes libkyrka usable for chats:
   type in the tunnel tail so heartbeats and traffic can be told apart.
 - `libkyrka-python.patch` — exposes `cathedral_liturgy()` to python and
   hands the liturgy peer list to the event callback. Without those a
-  client cannot tell a cathedral which devices it wants and cannot learn
-  who is in a group, so there is no 1:1 delivery and no groups at all.
+  client cannot tell a cathedral which devices it wants or hear which
+  ones are around, so there is nothing to deliver to.
 
 `make test` needs nothing built at all, it runs the chats against a fake.
 `make smoke` runs the same code against the real module rather than a fake,
@@ -125,8 +126,8 @@ offers to call it, which rings here with `take_calls=True`, see [Calls](#calls).
 
 A message waits in the peer outbox until the peer has stored it, so it
 gets through when the peer was asleep, and it is sent again every five
-seconds until it is acknowledged. Outboxes live in memory; nothing is
-written to disk here.
+seconds until it is acknowledged. Outboxes live in memory; the only
+thing written to disk is the roster cache, see [Group chats](#group-chats).
 
 ```python
 msg = chat.send(0x02, "are you there")
@@ -144,32 +145,76 @@ when it was talked to in the last minute, which is what Vigil does. Pass
 
 # Group chats
 
-A group is a liturgy in the group chat domain. Every member says it is in
-the group, the cathedral answers with the members that are online.
-
-There is no group key. Each member gets its own tunnel with its own keys
-and the message is sent over each in turn, so one member leaking does not
-expose a conversation with another.
+A group is owned by whoever creates it and is known by the owner and a
+random 64-bit id. The owner decides the members and the name and sends a
+roster around; the members know the group through those rosters and send a
+leave when they walk out of it. There is no group key and no group tunnel:
+a message in a group goes to every member as a group frame on its own
+one-to-one tunnel, so one member leaking does not expose a conversation
+with another.
 
 ```python
-chat.join(0x0007)
-chat.send_group("anyone about")
+crew = chat.group_create(name="crew", members=[0x02, 0x03])
+chat.send(crew, "anyone about")
 
-chat.on_joined(peer)
-chat.on_left(peer)
+chat.on_roster(group)                  # the owner sent a roster
+chat.on_member_join(group, peer)       # a peer joined, or was added
+chat.on_member_leave(group, peer)      # a peer left, or was removed
+chat.on_name_change(group, name)       # the owner renamed it
+chat.on_group_state(group)             # it became known, ended, we left
+                                       # it, or it removed us
 chat.on_group_delivered(ref, group, acked, pending)
 ```
 
-A group message goes to the members we have a tunnel with, one whose tunnel is
-down gets it when it comes back, and nothing is kept for a member that left.
-`on_group_delivered` counts down as they acknowledge it.
+Every member of the roster gets a copy that waits in its outbox until it
+acknowledges it, and `on_group_delivered` counts the copies as they come
+back; a copy is given up on after three days. An ended group, a group that
+we left and a group that removed us are frozen: sending into them raises a
+`GospelError`.
+
+A group that is not ours simply appears: `on_group_state` says so and the
+group shows up in `chat.groups`. Only the owner can rename it, change its
+members or end it, with `group_edit`, and a member walks out with
+`chat.group_leave(group)`.
+
+The rosters are the one thing this module keeps between runs, and they
+have to be kept: nobody sends a member a roster it did not ask for, so a
+restart that lost them would lock a member out of its groups. They go into
+`groups-<id>-<flock>.json` under the vigil-python state directory unless
+you pass a `roster_cache` of your own, or `roster_cache=False` to keep
+them in memory only.
+
+# Topics
+
+A topic is a chat of its own inside a one-to-one chat, and a group has
+topics under itself too. Either side of a one-to-one chat sets one up;
+under a group only the owner can, while everyone can write in them.
+
+```python
+topic = chat.topic_create(0x02, "weekend plans", color=0x204060)
+chat.send(topic, "saturday?")
+chat.topic_delete(topic)
+
+group_topic = chat.topic_create(crew, "logistics")
+chat.send(crew, "the pivot table", topic=group_topic)
+
+chat.on_topic_create(topic)            # in a chat or in a group
+chat.on_topic_delete(topic)
+```
+
+A topic has a random id, a name and a 24-bit color, all of it the setting
+side's choice. A peer that does not take topics gets the text alone and
+never hears about topics it cannot keep. Whatever arrives inside one
+carries its topic in `msg.topic`, and `msg.where` names the chat it lives
+in.
 
 # Images
 
 ```python
 chat.send_image(0x02, "plot.png")
 chat.send_image(0x02, png_bytes, name="plot.png", ref=7)
-chat.send_group_image("plot.png")
+chat.send_image(crew, "plot.png")
+chat.send_image(topic, "plot.png")
 ```
 
 An image is a path or bytes holding a PNG, JPEG, GIF or WebP of at most 4 MiB,
@@ -186,7 +231,8 @@ chat.on_data = lambda msg: open(msg.name, "wb").write(msg.data)
 ```
 
 `msg.media` is `image`, `file` or `voice`, `msg.name` the file name its sender
-gave it and `msg.data` the bytes, at most 4 MiB. The name came from a peer, so
+gave it and `msg.data` the bytes, at most 4 MiB; `msg.topic` and `msg.group`
+say where it was sent, as with text. The name came from a peer, so
 treat it like anything else that did. With `auto_ack=False` call `msg.ack()`
 once you have kept it, or it comes again after a minute. A peer's avatar comes
 through the same channel but not through `on_data`, see [Avatars](#avatars).
@@ -280,39 +326,45 @@ Hooks can be methods on a subclass or plain functions on the instance:
 | `on_group_delivered(ref, group, acked, pending)` | the group tally moved |
 | `on_peer(peer)` | a peer became reachable |
 | `on_name(peer)` | a peer changed its nickname or its signed name |
-| `on_typing(peer, typing)` | a peer started or stopped typing |
-| `on_joined(peer)` / `on_left(peer)` | group membership changed |
+| `on_typing(peer, typing, where)` | a peer started or stopped typing, where is the Topic or Group it types in, None in a one-to-one chat |
+| `on_roster(group)` | the owner sent a new roster |
+| `on_member_join(group, peer)` / `on_member_leave(group, peer)` | a group we are in changed members |
+| `on_name_change(group, name)` | a group we are in was renamed |
+| `on_group_state(group)` | a group became known, ended, we left it or it removed us |
+| `on_topic_create(topic)` / `on_topic_delete(topic)` | a topic appeared or went, in a chat or a group |
 | `on_offline()` | the cathedral stopped answering |
 
 The rest of the surface a program uses:
 
 ```python
 chat.reply(0x02, "hello back", msg)         # msg or a Quote
-chat.reply_group("as do I", msg)
-chat.leave()
+chat.reply(crew, "as do I", msg)
+chat.group_edit(crew, name="the crew", add=[0x04], remove=[0x03], end=False)
+chat.group_leave(crew)
 chat.open(0x02) / chat.close_chat(0x02)
-chat.typing(True) / chat.typing(True, 0x02)
+chat.typing(True) / chat.typing(True, 0x02) / chat.typing(True, topic)
 chat.outbox(0x02) / chat.forget(0x02)
-chat.roster() / chat.members() / chat.link(0x02) / chat.status()
+chat.roster() / chat.groups / chat.link(0x02) / chat.status()
 ```
 
-A received `msg` carries `text`, `peer`, `group`, `author`, `hash`, `quote`
-and `ref`. Text is normalized the way Vigil normalizes it, control
+A received `msg` carries `text`, `peer`, `group`, `topic`, `author`, `hash`,
+`quote` and `ref`. Text is normalized the way Vigil normalizes it, control
 characters become `?` and broken UTF-8 becomes `?`, so `msg.text` is always
-a `str` you can print. Messages are at most 512 bytes.
+a `str` you can print. Messages are at most 512 bytes, minus what the frame
+they ride in needs: a group message has 498 and a topic in a group 481.
 
 Constructor options beyond `config` and `nickname`:
 
 | option | meaning |
 |---|---|
-| `group` | join on start up, 0 (the default) to join none |
 | `auto_ack` | ack messages as they arrive, on by default |
 | `p2p` | try direct paths, overriding the config |
 | `cathedrals` | `[(host, port), ...]` instead of the configured one |
 | `signal_all` | signal every device in the flock |
 | `discoverable` | show up as a peer for devices using the same `liturgy_group` |
 | `take_data` | receive images, files and voice messages through `on_data` |
-| `features` | bits to announce; none by default, plus the name bit when the signature verifies |
+| `features` | bits to announce; reply, topic and group are always on, plus the data bit with `take_data` and the name bit when the signature verifies |
+| `roster_cache` | the file the groups we know are kept in, by default `groups.json` under the state directory, or False for memory only |
 
 With `auto_ack=False` nothing is acknowledged until you say you kept it,
 which is what you want if a message must reach a database before the sender
@@ -343,8 +395,9 @@ Before `make install` they need the built module on the path instead:
 $ PYTHONPATH=build/host/libkyrka/obj/python python3 examples/chatter.py -c gospel.conf -n alice
 ```
 
-`chatter.py` is a terminal client with a prompt, `/to 02` and `/join 0007`
-to point it at a device or a group. `echo.py` is the smallest thing that
+`chatter.py` is a terminal client with a prompt, `/to 02`, `/create crew 02`
+or `/in 1` to point it at a device or a group, and `/topic` to set one up.
+`echo.py` is the smallest thing that
 works, about twenty lines on top of `GospelChat`. `presence.py` watches the
 flock and says who is reachable and how. `call.py` answers or makes a voice
 call and sends back what it hears, see [Calls](#calls).
@@ -448,11 +501,11 @@ session picked up again after that asks again.
 
 By default the agent signals the whole flock. With `--liturgy 0007` it shows
 up as a peer only for devices using that `liturgy_group`, and a chat starts
-when one of them opens it. With `--group 0007`, or `/join 0007` in a
-one-to-one chat, it joins a group chat and answers what mentions it. Add
-`--no-signal-all` if it should only be seen in that group. A device outside
-the `liturgy_group` can still open a chat by id, the flock is what admits it
-and `--allow` is what gets it an answer.
+when one of them opens it. A group shows up the moment its owner adds the
+agent to the roster, and `/groups` and `/leave` in a one-to-one chat list
+them and walk out of one. A device outside the `liturgy_group` can still
+open a chat by id, the flock is what admits it and `--allow` is what gets
+it an answer.
 
 # Calls
 
@@ -513,10 +566,10 @@ here listens on a port you have to configure, and nothing opens a network
 interface.
 
 A 1:1 chat tunnel is numbered `our id << 8 | peer id` in the chat flock
-domain, a tunnel to a group member the same number in the group flock
-domain, and the liturgies carry our own id. Domains are stripped before
-keying, so the same two devices share nothing between a chat, a call and a
-group.
+domain and it carries everything for that peer, group frames included;
+the liturgies carry our own id and calls have a domain of their own.
+Domains are stripped before keying, so the same two devices share nothing
+between a chat and a call.
 
 Frames always leave at full size, so a text message, an acknowledgement and
 a heartbeat are the same length to anyone watching. Heartbeats go out every
