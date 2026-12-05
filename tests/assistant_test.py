@@ -445,6 +445,9 @@ def test_the_request():
         {"function"})
     ok("no time in the system prompt, so its prefix stays cached",
         "2026" not in body["messages"][0]["content"])
+    ok("it is a personal assistant", "I am your personal assistant" in
+        body["messages"][0]["content"])
+    ok("and not the chat app", "Vigil" not in body["messages"][0]["content"])
     chat.close()
 
     chat = home([text("Hi.")], think=True)

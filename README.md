@@ -562,6 +562,9 @@ reminder and listens in case they want something changed. A reminder by
 call is sent as a text as well, so there is a record of it. `--transcribe`
 turns voice messages into requests.
 
+`--avatar` gives it a picture for peers to show, as for `agent.py`: a PNG,
+JPEG, GIF or WebP of at most 32 KiB.
+
 # Calls
 
 Voice calls need [opuslib](https://pypi.org/project/opuslib/) and are

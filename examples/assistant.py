@@ -54,20 +54,21 @@ import pygospel  # noqa: E402
 
 from agent import log, chunk, CHUNK  # noqa: E402
 
-TIMEOUT     = 120
-MAX_TOKENS  = 8000
-TOOL_ROUNDS = 8
-HISTORY_MAX = 80
-FORGET      = 30
-DUE_EVERY   = 5
-LATE        = 600
-CALL_LINGER = 15
-REMIND      = (30,)
-WINDOW_DAYS = 14
-REPEATS     = ("daily", "weekdays", "weekly", "monthly")
-VIAS        = ("text", "call")
+TIMEOUT       = 120
+MAX_TOKENS    = 8000
+TOOL_ROUNDS   = 8
+HISTORY_MAX   = 80
+FORGET        = 30
+DUE_EVERY     = 5
+LATE          = 600
+CALL_LINGER   = 15
+REMIND        = (30,)
+WINDOW_DAYS   = 14
+REPEATS       = ("daily", "weekdays", "weekly", "monthly")
+VIAS          = ("text", "call")
+DEFAULT_GROUP = 0x0001
 
-HELP        = """\
+HELP          = """\
   <anything>        ask in your own words: notes, bookings, reminders
   /agenda [days]    what is booked, today and onwards, 7 days by default
   /notes [words]    your notes and the shared ones, or those with words
@@ -77,10 +78,12 @@ HELP        = """\
   /status           model, and whether it is thinking"""
 
 SYSTEM = """\
-You are %(nick)s, the personal assistant of %(owners)s. They reach you \
-through Vigil, a private chat on their phones, by typing, by voice message \
-or by calling you. You keep their notes, their calendar and their \
-reminders.
+You are the personal assistant of %(owners)s, and %(nick)s is the name \
+your device shows. They reach you through a private chat app on their \
+phones, by typing, by voice message or by calling you. You keep their \
+notes, their calendar and their reminders. When someone asks who or what \
+you are, say "I am your personal assistant" and what you can do for them. \
+The chat app is not you, never call yourself by its name.
 
 The tools are your only memory. Look things up rather than guessing, and \
 never say you did something that no tool did. Every message starts with \
@@ -1639,6 +1642,10 @@ class AssistantChat(pygospel.GospelChat):
             self.voice.close()
             self.voice = None
 
+    def on_peer(self, peer):
+        log("%02x (%s) is around, %s" % (peer.id, peer.best_name,
+            self.link(peer.id)))
+
     def on_offline(self):
         log("the cathedral stopped answering")
 
@@ -1696,6 +1703,9 @@ def main():
         "tools/hear.py")
     ap.add_argument("--speak", help="a command that talks on a call, see "
         "tools/speak.py")
+    ap.add_argument("--avatar",
+        help="a picture to show peers for this device, a PNG, JPEG, GIF or "
+        "WebP of at most 32 KiB")
 
     args = ap.parse_args()
     args.api_key = os.environ.get("ASSISTANT_API_KEY")
@@ -1749,6 +1759,9 @@ def main():
             config._validate()
 
         chat = AssistantChat(config, args)
+
+        if args.avatar:
+            chat.set_avatar(args.avatar)
     except ValueError:
         sys.exit("--liturgy wants a group in hex, not %s" % args.liturgy)
     except (pygospel.GospelError, OSError, sqlite3.Error) as e:
@@ -1759,9 +1772,21 @@ def main():
         ", ".join("%s (%02x)" % (name, id)
         for id, name in sorted(args.owners.items()))))
 
+    if chat.presence is not None:
+        log("a peer in liturgy_group %04x" % config.group)
+
+        if args.liturgy == "config" and config.group == DEFAULT_GROUP:
+            log("that is the group a configuration without liturgy_group "
+                "gets, if your phones use another one say --liturgy <group>")
+    else:
+        log("not in any liturgy_group, Vigil will not show us as online "
+            "without --liturgy")
+
+    log("%s the flock's peer lists" % ("in" if args.signal_all
+        else "not in"))
+
     if args.hear:
-        log("taking and making calls%s" % ("" if chat.presence is not None
-            else ", a Vigil will not list us without --liturgy"))
+        log("taking and making calls")
 
     try:
         chat.run()
