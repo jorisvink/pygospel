@@ -17,6 +17,12 @@ What changes is posted in topics of each person's chat with it: Calendar,
 Notes, Reminders, which is where reminders go off, and Shopping, the list
 the people share. A message written in a topic is answered there.
 
+A person can have it put a question to others, "ask mum and alice if Sunday
+works, they have two hours". Each of them gets the question and answers it
+by writing back, which is the one thing a --contact says that is listened
+to. Once all of them have answered, or the time is up, what they said is
+posted in the Answers topic of whoever asked.
+
 There is no agent process per conversation. The model is asked directly
 from a worker thread, with the notes, the calendar and the
 reminders as tools on a SQLite database, and the answer streams back onto the
@@ -69,6 +75,7 @@ LATE          = 600
 CALL_LINGER   = 15
 REMIND        = (30,)
 WINDOW_DAYS   = 14
+ANSWER_WITHIN = 86400
 REPEATS       = ("daily", "weekdays", "weekly", "monthly")
 VIAS          = ("text", "call")
 DEFAULT_GROUP = 0x0001
@@ -76,6 +83,9 @@ CALENDAR      = "Calendar"
 NOTES         = "Notes"
 REMINDERS     = "Reminders"
 SHOPPING      = "Shopping"
+ANSWERS       = "Answers"
+ANSWERED      = "\u2705"
+UNANSWERED    = "\u274c"
 OWNED         = ("my ", "min ", "mitt ")
 SPACER        = "\u2800"
 ME            = ("me", "myself", "i", "jag", "mig", "mej")
@@ -90,7 +100,7 @@ UNDONE = ("[No tool ran for that, so nothing was stored or changed. "
     "new.]")
 
 TOPICS = {CALENDAR: 0x3b82f6, NOTES: 0xeab308, REMINDERS: 0xef4444,
-    SHOPPING: 0x22c55e}
+    SHOPPING: 0x22c55e, ANSWERS: 0xa855f7}
 
 PARTNER = ("husband", "wife", "partner", "spouse", "man", "make", "maken",
     "fru", "frun", "sambo", "sambon")
@@ -137,9 +147,17 @@ The owners share one shopping list of what they need to buy. Add to it, \
 take things off as they are bought, and when someone says the shopping is \
 done, empty it with shopping_done, keeping what they say they did not get.
 
-Each owner's chat with you has the topics Calendar, Notes, Reminders and \
-Shopping, where what changes is posted for them. A message written in one \
-of them is most likely about what the topic is for.
+To find out something from other people, put it to them with \
+ask_question: each of them gets the question and answers it themselves, \
+and what they said is posted for the speaker once all of them have \
+answered or the time they were given is up, a day unless the speaker says \
+otherwise. Do not wait for the answers or make them up. When the speaker \
+is the one answering a question listed below as waiting for them, pass \
+their answer on with answer_question.
+
+Each owner's chat with you has the topics Calendar, Notes, Reminders, \
+Shopping and Answers, where what changes is posted for them. A message \
+written in one of them is most likely about what the topic is for.
 
 Answer briefly in plain text without markdown, in the language you were \
 spoken to in. When you booked, changed or set something, say what with the \
@@ -215,6 +233,22 @@ create table if not exists preferences (
     shared integer not null default 0,
     text text not null,
     created integer not null
+);
+create table if not exists questions (
+    id integer primary key,
+    author integer not null,
+    text text not null,
+    hash text not null,
+    asked integer not null,
+    expires integer not null,
+    closed integer
+);
+create table if not exists answers (
+    question integer not null references questions(id) on delete cascade,
+    peer integer not null,
+    text text,
+    at integer,
+    primary key (question, peer)
 );
 create table if not exists kv (key text primary key, value text);
 """
@@ -315,6 +349,22 @@ TOOLS = [
         "to": PEOPLE,
         "text": prop("string", "the message"),
     }, ["to", "text"]),
+    tool("ask_question", "Put a question to other people and collect what "
+        "they answer. The answers are posted for the speaker once everyone "
+        "has answered or the time is up.", {
+        "question": prop("string", "the question, as it will be put to "
+            "them"),
+        "to": PEOPLE,
+        "until": prop("string", WHEN + ", when to stop waiting for answers, "
+            "a day from now if left out"),
+    }, ["question", "to"]),
+    tool("find_questions", "The questions the speaker asked, the latest "
+        "first, with who has answered so far and what.", {}),
+    tool("answer_question", "Pass on the speaker's answer to a question "
+        "that is waiting for them.", {
+        "id": prop("integer", "the question"),
+        "answer": prop("string", "their answer, in their own words"),
+    }, ["id", "answer"]),
     tool("add_shopping", "Put things on the shared shopping list.", {
         "items": ITEMS,
     }, ["items"]),
@@ -1055,6 +1105,127 @@ class Desk:
         return {"sent_to": self.names(peers)}
 
     #
+    # Questions.
+    #
+
+    def waiting(self, peer):
+        """The open questions someone has yet to answer, the oldest first."""
+
+        return self.store.rows("select q.* from questions q join answers a "
+            "on a.question = q.id where q.closed is null and a.peer = ? and "
+            "a.text is null order by q.id", (peer,))
+
+    def record(self, id, peer, text, actions):
+        self.store.write("update answers set text = ?, at = ? where "
+            "question = ? and peer = ?", (text, self.clock.now(), id, peer))
+        self.settle(id, actions)
+
+    def settle(self, id, actions):
+        """
+        Close a question everyone has answered or whose time is up, and
+        post what came of it for whoever asked. Whether it closed.
+        """
+
+        now = self.clock.now()
+
+        with self.store.lock, self.store.db:
+            question = self.store.db.execute("select * from questions where "
+                "id = ? and closed is null", (id,)).fetchone()
+
+            if question is None:
+                return False
+
+            rows = self.store.db.execute("select * from answers where "
+                "question = ? order by at is null, at, rowid",
+                (id,)).fetchall()
+
+            if question["expires"] > now and any(r["text"] is None
+                for r in rows):
+                return False
+
+            self.store.db.execute("update questions set closed = ? where "
+                "id = ?", (now, id))
+
+        lines = ["Question: %s" % question["text"]]
+
+        for r in rows:
+            if r["text"] is None:
+                lines.append("%s %s" % (UNANSWERED, self.store.name(
+                    r["peer"])))
+            else:
+                lines.append("%s %s: %s" % (ANSWERED, self.store.name(
+                    r["peer"]), r["text"]))
+
+        self.post(actions, [question["author"]], ANSWERS, "\n".join(lines))
+
+        return True
+
+    def do_ask_question(self, speaker, args, actions):
+        now = self.clock.now()
+        until = self.clock.parse(args["until"], "until") \
+            if "until" in args else now + ANSWER_WITHIN
+        peers = [peer for peer in self.who(args["to"], speaker)
+            if peer != speaker]
+
+        if not peers:
+            raise Refused("a question goes to other people, say who to ask")
+
+        if until <= now:
+            raise Refused("%s has already been" % self.clock.text(until))
+
+        text = "%s asks: %s\nAnswer by replying to this message, before %s." \
+            % (self.store.name(speaker), args["question"],
+            self.clock.text(until))
+        first = pygospel.Message(chunk(text, CHUNK)[0])
+
+        with self.store.lock, self.store.db:
+            id = self.store.db.execute("insert into questions (author, "
+                "text, hash, asked, expires) values (?, ?, ?, ?, ?)",
+                (speaker, args["question"], str(first.hash), now,
+                until)).lastrowid
+
+            for peer in peers:
+                self.store.db.execute("insert into answers (question, peer) "
+                    "values (?, ?)", (id, peer))
+
+        self.post(actions, peers, None, text)
+
+        return {"id": id, "asked": self.names(peers),
+            "answers_until": self.clock.text(until)}
+
+    def do_find_questions(self, speaker, args, actions):
+        out = []
+
+        for q in self.store.rows("select * from questions where author = ? "
+            "order by id desc limit 10", (speaker,)):
+            rows = self.store.rows("select * from answers where question = ? "
+                "order by at is null, at, rowid", (q["id"],))
+            out.append({"id": q["id"], "question": q["text"],
+                "asked": self.clock.text(q["asked"]),
+                "open_until": None if q["closed"] else
+                self.clock.text(q["expires"]),
+                "answers": {self.store.name(r["peer"]): r["text"]
+                for r in rows if r["text"] is not None},
+                "no_answer_from": [self.store.name(r["peer"]) for r in rows
+                if r["text"] is None]})
+
+        return out
+
+    def do_answer_question(self, speaker, args, actions):
+        found = self.store.row("select q.* from questions q join answers a "
+            "on a.question = q.id where q.id = ? and q.closed is null and "
+            "a.peer = ?", (args["id"], speaker))
+
+        if found is None:
+            raise Refused("there is no open question %d put to them"
+                % args["id"])
+
+        self.record(found["id"], speaker, args["answer"], actions)
+
+        return {"answered": found["id"],
+            "passed_on_to": self.store.name(found["author"])}
+
+    #
     # The shopping list.
     #
 
@@ -1310,14 +1481,26 @@ class Brain:
         """
 
         kept = self.desk.preferences(speaker)
+        asked = self.desk.waiting(speaker)
+        name = self.desk.store.name(speaker)
 
-        if not kept:
+        if not kept and not asked:
             return self.system
 
-        return {"role": "system", "content": "%s\n\nHow %s wants things "
-            "done, follow it:\n%s" % (self.system["content"],
-            self.desk.store.name(speaker), "\n".join("- %s (#%d)" % (
-            r["text"], r["id"]) for r in kept))}
+        content = self.system["content"]
+
+        if kept:
+            content += "\n\nHow %s wants things done, follow it:\n%s" % (
+                name, "\n".join("- %s (#%d)" % (r["text"], r["id"])
+                for r in kept))
+
+        if asked:
+            content += "\n\nQuestions waiting for %s to answer:\n%s" % (
+                name, "\n".join("- #%d from %s: %s" % (r["id"],
+                self.desk.store.name(r["author"]), r["text"])
+                for r in asked))
+
+        return {"role": "system", "content": content}
 
     def body(self, messages, speaker=None):
         return {"model": self.opts.model, "max_tokens": MAX_TOKENS,
@@ -1682,6 +1865,9 @@ class AssistantChat(pygospel.GospelChat):
         if not text:
             return
 
+        if self.answered(msg):
+            return
+
         if not self.allowed(msg):
             log("%s says %r, and is not someone we answer" % (msg.where,
                 text))
@@ -1694,6 +1880,46 @@ class AssistantChat(pygospel.GospelChat):
             return
 
         self.conversation(msg).feed(msg)
+
+    def answered(self, msg):
+        """
+        Whether a message was its author's answer to a question, kept if
+        so. A reply to the question is one from anybody. Whatever else a
+        contact writes is one too while a question waits for them, but an
+        owner may be asking for something, and that is the model's to tell.
+        """
+
+        if msg.group is not None:
+            return False
+
+        who = msg.author
+        found = None
+
+        if msg.quote is not None and msg.quote.author == self.spi:
+            found = self.store.row("select q.* from questions q join "
+                "answers a on a.question = q.id where q.closed is null and "
+                "a.peer = ? and q.hash = ? order by q.id desc", (who,
+                str(msg.quote.hash)))
+
+        if found is None and who not in self.opts.owners:
+            waiting = self.desk.waiting(who)
+            found = waiting[0] if waiting else None
+
+        if found is None:
+            return False
+
+        actions = []
+        text = msg.text.strip()
+
+        log("%02x: answers question %d: %s" % (who, found["id"], text))
+        self.desk.record(found["id"], who, text, actions)
+        self.answer(msg, "Thanks, I am passing that on to %s."
+            % self.store.name(found["author"]))
+
+        for action in actions:
+            self.act(action)
+
+        return True
 
     def on_data(self, msg):
         if not self.allowed(msg):
@@ -1903,9 +2129,20 @@ class AssistantChat(pygospel.GospelChat):
         self.dial()
 
     def due(self):
-        """Every reminder whose time has come, out it goes."""
+        """
+        Every reminder whose time has come, out it goes, and every question
+        whose time is up, with the answers it got.
+        """
 
         now = self.clock.now()
+        actions = []
+
+        for row in self.store.rows("select id from questions where closed "
+            "is null and expires <= ?", (now,)):
+            self.desk.settle(row["id"], actions)
+
+        for action in actions:
+            self.act(action)
 
         for row in self.store.rows("select * from reminders where sent is "
             "null and at <= ? order by at", (now,)):

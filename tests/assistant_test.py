@@ -620,6 +620,120 @@ def test_topics_carry_what_changes():
     chat.close()
 
 
+def test_a_question_collects_its_answers():
+    chat = home()
+    out, actions = tool(chat, "ask_question", {"question": "Pizza on Friday?",
+        "to": ["mum", "alice", "me"], "until": "2026-12-05T14:00"})
+    words = ("bob asks: Pizza on Friday?\nAnswer by replying to this "
+        "message, before Sat 5 Dec 14:00.")
+
+    check("put to the others, not to himself", actions, [
+        ("post", MUM, None, words), ("post", ALICE, None, words)])
+    check("and said so", out, {"id": 1, "asked": ["mum", "alice"],
+        "answers_until": "Sat 5 Dec 14:00"})
+
+    say(chat, "yes please", peer=MUM)
+    check("a contact's words are her answer", chat.sent, [(MUM,
+        "Thanks, I am passing that on to bob.")])
+    say(chat, "see you then", peer=MUM)
+    check("only once", len(chat.sent), 1)
+    check("he can see how far it got", tool(chat, "find_questions", {})[0], [
+        {"id": 1, "question": "Pizza on Friday?", "asked": "Sat 5 Dec 12:00",
+        "open_until": "Sat 5 Dec 14:00", "answers": {"mum": "yes please"},
+        "no_answer_from": ["alice"]}])
+
+    chat.sent, chat.into = [], []
+    chat.on_message(pygospel.Message("no pineapple", peer=ALICE,
+        quote=pygospel.Quote(chat.spi, pygospel.Message(words).hash)))
+    check("an owner answers by replying to it, and he is told",
+        list(zip(chat.sent, chat.into)), [
+        ((ALICE, "Thanks, I am passing that on to bob."), None),
+        ((BOB, assistant.SPACER), "Answers"),
+        ((BOB, "Question: Pizza on Friday?\n\u2705 mum: yes please\n"
+        "\u2705 alice: no pineapple"), "Answers")])
+    check("nobody asked the model", chat.model.asked, [])
+
+    chat.sent = []
+    chat.now = at(2026, 12, 5, 15, 0)
+    chat.due()
+    say(chat, "or maybe not", peer=MUM)
+    check("closed for good", chat.sent, [])
+
+    for who in (["me"], ["bob"]):
+        try:
+            tool(chat, "ask_question", {"question": "Why?", "to": who})
+            ok("not only himself", False)
+        except assistant.Refused:
+            ok("not only himself", True)
+
+    chat.close()
+
+
+def test_a_question_closes_when_its_time_is_up():
+    chat = home()
+    tool(chat, "ask_question", {"question": "Sunday lunch?",
+        "to": ["mum", "alice", "09"], "until": "2026-12-05T14:00"})
+    tool(chat, "ask_question", {"question": "And Monday?", "to": ["mum"]},
+        speaker=ALICE)
+    say(chat, "I can", peer=MUM)
+
+    chat.sent, chat.into = [], []
+    chat.now = at(2026, 12, 5, 13, 59)
+    chat.due()
+    check("not before", chat.sent, [])
+
+    chat.now = at(2026, 12, 5, 14, 0)
+    chat.due()
+    chat.due()
+    check("those who did not answer get a cross, once",
+        list(zip(chat.sent, chat.into)), [
+        ((BOB, assistant.SPACER), "Answers"),
+        ((BOB, "Question: Sunday lunch?\n\u2705 mum: I can\n"
+        "\u274c alice\n\u274c 09"), "Answers")])
+
+    chat.sent, chat.into = [], []
+    say(chat, "Monday too", peer=MUM)
+    check("her next words answer the next question, a day to do it in",
+        list(zip(chat.sent, chat.into))[1:], [
+        ((ALICE, assistant.SPACER), "Answers"),
+        ((ALICE, "Question: And Monday?\n\u2705 mum: Monday too"),
+        "Answers")])
+    chat.close()
+
+
+def test_an_owner_answers_through_the_model():
+    chat = home([text("Hi.")], [use("answer_question", {"id": 1,
+        "answer": "yes"})], [text("I told bob.")], [text("Hi.")])
+    say(chat, "hello", peer=ALICE)
+    tool(chat, "ask_question", {"question": "Pizza on Friday?",
+        "to": ["alice"]})
+
+    chat.sent, chat.into = [], []
+    say(chat, "tell bob yes to the pizza", peer=ALICE)
+    ok("the model is told what waits for her", chat.model.asked[1][
+        "messages"][0]["content"].endswith("Questions waiting for alice to "
+        "answer:\n- #1 from bob: Pizza on Friday?"))
+    check("she is answered and he gets hers",
+        list(zip(chat.sent, chat.into)), [
+        ((ALICE, "I told bob."), None),
+        ((BOB, assistant.SPACER), "Answers"),
+        ((BOB, "Question: Pizza on Friday?\n\u2705 alice: yes"),
+        "Answers")])
+
+    say(chat, "hello", peer=ALICE)
+    check("and then nothing waits", chat.model.asked[3]["messages"][0][
+        "content"], chat.brain.system["content"])
+
+    try:
+        tool(chat, "answer_question", {"id": 1, "answer": "no"},
+            speaker=ALICE)
+        ok("a closed question takes no answer", False)
+    except assistant.Refused:
+        ok("a closed question takes no answer", True)
+
+    chat.close()
+
+
 def test_preferences_are_kept_and_followed():
     chat = home([use("add_preference", {"text": "answer in Swedish"})],
         [text("Okej.")], [text("Hej.")], [text("Hi.")])
@@ -665,7 +779,8 @@ def test_a_message_sets_up_the_missing_topics():
     check("none for her yet", chat.peer(ALICE).topics, {})
 
     say(chat, "/help", peer=ALICE)
-    check("a command does it too", len(chat.peer(ALICE).topics), 4)
+    check("a command does it too", len(chat.peer(ALICE).topics),
+        len(assistant.TOPICS))
 
     say(chat, "hello", peer=MUM)
     check("never for a contact", chat.peer(MUM).topics, {})
