@@ -237,6 +237,15 @@ def speakable(text):
     return text if any(c.isalnum() for c in text) else ""
 
 
+def working_sound():
+    """The soft tone a call hears every so often while an answer is coming."""
+
+    return b"".join(struct.pack("<h", int(WORKING_LEVEL *
+        math.sin(2 * math.pi * WORKING_HZ * n / 48000) *
+        math.sin(math.pi * n / WORKING_LEN)))
+        for n in range(WORKING_LEN))
+
+
 class Unsent(Exception):
     """A piece the chat would not take, and how many went before it."""
 
@@ -2098,10 +2107,7 @@ class AgentChat(pygospel.GospelChat):
         self.voices = None
         self.renders = None
         self.voice = None
-        self.working_sound = b"".join(struct.pack("<h", int(WORKING_LEVEL *
-            math.sin(2 * math.pi * WORKING_HZ * n / 48000) *
-            math.sin(math.pi * n / WORKING_LEN)))
-            for n in range(WORKING_LEN))
+        self.working_sound = working_sound()
 
         if opts.transcribe:
             self.voices = Transcriber(self, shlex.split(opts.transcribe))

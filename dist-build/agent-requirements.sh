@@ -1,9 +1,9 @@
 #!/bin/sh
 #
-# What agent.py needs for --transcribe, --hear, --speak and --render, each in
-# a virtualenv of its own under $REQDIR, plus opuslib for taking calls in the
-# one the agent runs from, and the models. Running it again only adds what is
-# missing.
+# What agent.py and assistant.py need for --transcribe, --hear, --speak and
+# --render, each in a virtualenv of its own under $REQDIR, plus opuslib for
+# calls in the one they run from, and the models. Running it again only adds
+# what is missing.
 #
 
 set -e
@@ -74,6 +74,7 @@ cp tools/render.py $TOOLDIR
 cp tools/transcribe.py $TOOLDIR
 
 cp examples/agent.py $REQDIR
+cp examples/assistant.py $REQDIR
 
 mkdir -p $LIBDIR
 cp src/pygospel.py $LIBDIR

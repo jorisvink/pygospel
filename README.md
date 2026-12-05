@@ -397,6 +397,7 @@ $ python3 examples/chatter.py -c gospel.conf -n alice
 $ python3 examples/echo.py -c gospel.conf
 $ python3 examples/presence.py -c gospel.conf
 $ python3 examples/agent.py -c gospel.conf -d ~/src
+$ ASSISTANT_API=http://localhost:8000/v1 python3 examples/assistant.py -c gospel.conf --person 02=bob
 ```
 
 Before `make install` they need the built module on the path instead:
@@ -516,6 +517,50 @@ agent to the roster, and `/groups` and `/leave` in a one-to-one chat list
 them and walk out of one. A device outside the `liturgy_group` can still
 open a chat by id, the flock is what admits it and `--allow` is what gets
 it an answer.
+
+# A household assistant
+
+`examples/assistant.py` is a peer that keeps notes, a shared calendar and
+reminders for a household, asked in your own words by chat, voice message
+or phone call:
+
+```
+$ PYTHONPATH=build/host/libkyrka/obj/python python3 examples/assistant.py \
+    -c gospel.conf -n home --api http://localhost:8000/v1 \
+    --person 02=bob --person 03=alice \
+    --contact 05=mum --tz Europe/Stockholm --morning 07:30
+```
+
+Each `--person` may use it. A `--contact` only receives: bookings can be
+shared with it and reminders sent to it, by text or by a call that speaks
+them, but what it says is not taken as a request. More contacts can be added
+from the chat, "add carol as 0a".
+
+There is no agent process behind it. Each turn is a streamed request to an
+OpenAI compatible chat completions API, with the notes, the calendar and the
+reminders as tools on a SQLite file, `assistant.db` under the state
+directory, and it runs in a worker thread so the loop never waits on it.
+`--api`, or `ASSISTANT_API` in the environment, says where the model is and
+`--model` which one, the first the API lists by default. vLLM needs `--enable-auto-tool-choice` and a
+`--tool-call-parser` to take tools. The model's thinking stays off unless
+you pass `--think`, since these requests are answered sooner without it.
+
+`/agenda`, `/notes`, `/reminders` and `/contacts` answer straight from the
+database without asking the model, and `/new` starts the conversation over.
+A conversation also starts over after `--forget` minutes of quiet; what was
+stored stays.
+
+A booking reminds its owner and everyone it is shared with `--remind`
+minutes before it starts, and moving it moves its reminders. Reminders can
+repeat daily, on weekdays, weekly or monthly, and one that comes due while
+the assistant was not running goes out late and says so. With `--morning`
+each person gets their day at that time, when there is something in it.
+
+`--hear` and `--speak` work as for `agent.py`: a person can call the
+assistant and talk to it, and a reminder by call rings the device, says the
+reminder and listens in case they want something changed. A reminder by
+call is sent as a text as well, so there is a record of it. `--transcribe`
+turns voice messages into requests.
 
 # Calls
 
@@ -639,7 +684,9 @@ built module, `make dist-clean` also drops the downloaded tarballs.
 | `tests/fakekyrka.py` | an in-process libkyrka and cathedral |
 | `tests/gospel_test.py` | the protocol and state machine, no network |
 | `tests/smoke.py` | the same against the real libkyrka |
-| `examples/` | a terminal client, an echo bot, a flock watcher, an agent peer |
+| `tests/agent_test.py` | the agent peer, no child and no network |
+| `tests/assistant_test.py` | the household assistant, with a fake model |
+| `examples/` | a terminal client, an echo bot, a flock watcher, an agent peer, a household assistant |
 | `tools/cathedral/` | fetches sanctum, runs a cathedral, talks to it |
 | `tools/transcribe.py` | the words of an audio file, for agents |
 | `tools/hear.py` | the words of a call as they are said, for agents |

@@ -12,9 +12,10 @@ PYSITE?=$(shell $(PYTHON) -c \
     'import sysconfig; print(sysconfig.get_path("purelib"))')
 
 SRC=	src/pygospel.py
-TESTS=	tests/gospel_test.py tests/agent_test.py
+TESTS=	tests/gospel_test.py tests/agent_test.py tests/assistant_test.py
 TOOLS=	examples/chatter.py examples/echo.py examples/presence.py \
-	examples/agent.py examples/call.py tools/transcribe.py tools/render.py \
+	examples/agent.py examples/assistant.py examples/call.py \
+	tools/transcribe.py tools/render.py \
 	tools/hear.py tools/speak.py
 
 all: python-mod
