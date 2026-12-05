@@ -79,8 +79,16 @@ SHOPPING      = "Shopping"
 OWNED         = ("my ", "min ", "mitt ")
 ME            = ("me", "myself", "i", "jag", "mig", "mej")
 SELF          = re.compile(r"\b(me|myself|mig|mej|us|oss|ourselves)\b")
+CLAIM         = re.compile(r"\b(added|booked|set|noted|saved|kept|removed|"
+    r"deleted|cancel+ed|shared|scheduled|updated|changed|moved|cleared|"
+    r"took off|taken off|lagt till|lade till|bokat|bokade|ställt in|"
+    r"sparat|tagit bort|tog bort|antecknat|ändrat|flyttat|delat)\b", re.I)
+UNDONE = ("[No tool ran for that, so nothing was stored or changed. "
+    "If it asked for a change, call the tool for it now. If you were only "
+    "telling what was done before, answer again without claiming anything "
+    "new.]")
 
-TOPICS        = {CALENDAR: 0x3b82f6, NOTES: 0xeab308, REMINDERS: 0xef4444,
+TOPICS = {CALENDAR: 0x3b82f6, NOTES: 0xeab308, REMINDERS: 0xef4444,
     SHOPPING: 0x22c55e}
 
 PARTNER = ("husband", "wife", "partner", "spouse", "man", "make", "maken",
@@ -227,8 +235,8 @@ def tool(name, text, props, required=()):
 WHEN   = "local time, YYYY-MM-DDTHH:MM"
 PEOPLE = prop("array", "names from the contacts, device ids in hex, or me",
     items={"type": "string"})
-ITEMS = prop("array", "things to buy, each as they said it, like 2 l milk",
-    items={"type": "string"})
+ITEMS = prop("array", "things to buy, each in their words, with an "
+    "amount only when they said one", items={"type": "string"})
 
 TOOLS = [
     tool("add_note", "Keep a note for whoever is speaking.", {
@@ -1394,6 +1402,7 @@ class Brain:
         final = ""
         started = time.monotonic()
         usage = {}
+        used = False
 
         try:
             for _ in range(TOOL_ROUNDS):
@@ -1413,8 +1422,16 @@ class Brain:
 
                 messages.append(reply)
 
+                if not calls and not used and CLAIM.search(said):
+                    used = True
+                    log("%02x: claimed without a tool: %r" % (speaker, said))
+                    messages.append({"role": "user", "content": UNDONE})
+                    continue
+
                 if not calls:
                     break
+
+                used = True
 
                 if finish == "length":
                     raise Trouble("the answer was cut off")

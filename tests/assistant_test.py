@@ -669,6 +669,35 @@ def test_a_message_sets_up_the_missing_topics():
     chat.close()
 
 
+def test_a_claim_without_a_tool_is_sent_back():
+    chat = home([text("I've added milk to the shopping list.")],
+        [use("add_shopping", {"items": ["milk"]})],
+        [text("Added milk to the shopping list.")])
+    say(chat, "milk")
+
+    check("asked again, told nothing was stored",
+        chat.model.asked[1]["messages"][-1], {"role": "user",
+        "content": assistant.UNDONE})
+    check("now it is on the list", [r["item"] for r in
+        chat.store.rows("select item from shopping")], ["milk"])
+    check("and only the true answer is said", chat.sent[0],
+        (BOB, "Added milk to the shopping list."))
+
+    chat = home([text("Hello, how can I help?")])
+    say(chat, "hello")
+    check("an answer that claims nothing is asked once",
+        len(chat.model.asked), 1)
+
+    chat = home([use("add_note", {"text": "x"})], [text("Noted.")])
+    say(chat, "note x")
+    check("nor a claim after a tool ran", len(chat.model.asked), 2)
+
+    chat = home([text("I added it.")], [text("I added it.")])
+    say(chat, "milk")
+    check("and it is sent back only once", len(chat.model.asked), 2)
+    chat.close()
+
+
 def test_clock():
     clock = assistant.Clock(TZ)
     friday = at(2026, 12, 4, 8, 0)
