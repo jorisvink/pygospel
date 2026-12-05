@@ -597,13 +597,15 @@ def test_topics_carry_what_changes():
     check("answered there, and her topic told, not his again",
         list(zip(chat.sent, chat.into)), [
         ((BOB, "Milk is on the list."), "Shopping"),
+        ((ALICE, assistant.SPACER), "Shopping"),
         ((ALICE, "bob added milk.\nStill to get:\n- milk"), "Shopping")])
 
     chat.sent, chat.into = [], []
     tool(chat, "add_reminder", {"text": "bins", "at": "2026-12-05T12:00"})
     tool(chat, "add_reminder", {"text": "pills", "at": "2026-12-05T12:00"})
     chat.due()
-    check("reminders go off in reminders", chat.into, ["Reminders"] * 2)
+    check("reminders go off in reminders, a line needs no space",
+        chat.into, ["Reminders"] * 2)
     check("one topic of each", sorted(t.name for t in
         chat.peer(BOB).topics.values()), sorted(assistant.TOPICS))
 
@@ -612,7 +614,8 @@ def test_topics_carry_what_changes():
     tool(chat, "add_event", {"title": "Dentist", "start": "2026-12-05T15:00"})
     chat.morning()
     check("the day comes in the calendar", list(zip(chat.sent, chat.into)),
-        [((BOB, "Good morning, today:\nSat 5 Dec\n  15:00 Dentist"),
+        [((BOB, assistant.SPACER), "Calendar"),
+        ((BOB, "Good morning, today:\nSat 5 Dec\n  15:00 Dentist"),
         "Calendar")])
     chat.close()
 

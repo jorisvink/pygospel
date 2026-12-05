@@ -77,6 +77,7 @@ NOTES         = "Notes"
 REMINDERS     = "Reminders"
 SHOPPING      = "Shopping"
 OWNED         = ("my ", "min ", "mitt ")
+SPACER        = "\u2800"
 ME            = ("me", "myself", "i", "jag", "mig", "mej")
 SELF          = re.compile(r"\b(me|myself|mig|mej|us|oss|ourselves)\b")
 CLAIM         = re.compile(r"\b(added|booked|set|noted|saved|kept|removed|"
@@ -1771,9 +1772,18 @@ class AssistantChat(pygospel.GospelChat):
             return peer
 
     def tell(self, peer, text, topic=None):
-        target = self.place(peer, topic)
+        """
+        Text for someone, where it belongs. A list in a topic comes after a
+        blank message, so one list stands apart from the one before.
+        """
 
-        for piece in chunk(text, CHUNK):
+        target = self.place(peer, topic)
+        pieces = chunk(text, CHUNK)
+
+        if topic is not None and target is not peer and "\n" in text:
+            pieces = [SPACER] + list(pieces)
+
+        for piece in pieces:
             try:
                 self.send(target, piece)
             except pygospel.GospelError as e:
