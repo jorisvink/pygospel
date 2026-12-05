@@ -42,11 +42,21 @@ Make sure you have python3-dev or equivalent installed.
 
 `make` downloads libkyrka, checks its checksum, unpacks it under `build/`
 and applies `dist-build/patches`. It needs the python3 development headers
-and libsodium (libkyrka gets AES-GCM, x25519 and ed25519 from it). If you
-would rather not use the libsodium your distribution ships:
+and libsodium (libkyrka gets x25519 and ed25519 from it). If you would
+rather not use the libsodium your distribution ships:
 
 ```
 $ make LIBSODIUM_PATH=/path/to/installed/libsodium
+```
+
+AES-GCM comes from libsodium on x86_64 only. libsodium before 1.0.19
+refuses AES-GCM on anything without AES-NI, so on aarch64 and every other
+machine `make` also downloads mbedtls, checks its checksum and links it
+into libkyrka statically. `CIPHER` overrides the choice, as either
+`libsodium-aes-gcm` or `mbedtls-aes-gcm`:
+
+```
+$ make CIPHER=mbedtls-aes-gcm
 ```
 
 The two patches are what makes libkyrka usable for chats:
