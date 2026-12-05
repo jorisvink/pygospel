@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 
 """
-A household assistant as a gospel peer: notes, a shared calendar and
-reminders, by chat, by voice message and by phone.
+A household assistant as a gospel peer: notes, a shared calendar,
+reminders and a shopping list, by chat, by voice message and by phone.
 
     $ PYTHONPATH=build/host/libkyrka/obj/python \
         python3 examples/assistant.py -c gospel.conf -n home \
@@ -12,6 +12,10 @@ Each --person is a device that may talk to it, under the name it goes by.
 --contact adds a device that only receives, so a reminder can go to it but
 nothing it says is taken as a request. Both can also be added from the chat,
 "add mum as 05".
+
+What changes is posted in topics of each person's chat with it: Calendar,
+Notes, Reminders, which is where reminders go off, and Shopping, the list
+the people share. A message written in a topic is answered there.
 
 There is no agent process per conversation. The model is asked directly
 from a worker thread, with the notes, the calendar and the
@@ -34,6 +38,7 @@ import os
 import sys
 import json
 import time
+import re
 import queue
 import shlex
 import sqlite3
@@ -67,12 +72,27 @@ WINDOW_DAYS   = 14
 REPEATS       = ("daily", "weekdays", "weekly", "monthly")
 VIAS          = ("text", "call")
 DEFAULT_GROUP = 0x0001
+CALENDAR      = "Calendar"
+NOTES         = "Notes"
+REMINDERS     = "Reminders"
+SHOPPING      = "Shopping"
+OWNED         = ("my ", "min ", "mitt ")
+ME            = ("me", "myself", "i", "jag", "mig", "mej")
+SELF          = re.compile(r"\b(me|myself|mig|mej|us|oss|ourselves)\b")
 
-HELP          = """\
+TOPICS        = {CALENDAR: 0x3b82f6, NOTES: 0xeab308, REMINDERS: 0xef4444,
+    SHOPPING: 0x22c55e}
+
+PARTNER = ("husband", "wife", "partner", "spouse", "man", "make", "maken",
+    "fru", "frun", "sambo", "sambon")
+
+HELP = """\
   <anything>        ask in your own words: notes, bookings, reminders
   /agenda [days]    what is booked, today and onwards, 7 days by default
   /notes [words]    your notes and the shared ones, or those with words
   /reminders        what is set to go off, for you or by you
+  /shopping         what is on the shopping list
+  /prefs            how you asked me to do things, kept for good
   /contacts         who reminders and bookings can go to
   /new              forget this conversation, keep everything stored
   /status           model, and whether it is thinking"""
@@ -93,16 +113,41 @@ you give the tools are local, written YYYY-MM-DDTHH:MM, in %(tz)s; work out \
 "tomorrow at three" or "in twenty minutes" from the time on the message.
 
 People are named by their name in the contacts or by a device in hex, and \
-"me" is whoever is speaking. Notes are private to whoever wrote them unless \
-shared. A booking is seen by its owner and whoever it is shared with. When \
-someone books something for "us" or "we", share it with the other owner. \
-Reminders can go to anyone in the contacts, as a text or as a phone call \
-that speaks them. To call someone with something right now, set a \
-reminder by call without a time.
+"me" is whoever is speaking.%(partners)s Notes are private to whoever wrote \
+them unless shared. A booking is seen by its owner and whoever it is shared \
+with. When someone books something for "us" or "we", share it with the \
+other owner.
 
-Answer in a line or two of plain text without markdown, in the language \
-you were spoken to in. When you booked, changed or set something, say what \
-with the day and time written out, like Sat 6 Dec 15:00. When something \
+Reminders can go to anyone in the contacts, as a text or as a phone call \
+that speaks them. A reminder is for whoever it names, who is often not the \
+speaker: "remind Sam to call the bank" goes to Sam, only "remind me" goes \
+to me. Always say who it is for. To call someone with something right \
+now, set a reminder by call without a time.
+
+The owners share one shopping list of what they need to buy. Add to it, \
+take things off as they are bought, and when someone says the shopping is \
+done, empty it with shopping_done, keeping what they say they did not get.
+
+Each owner's chat with you has the topics Calendar, Notes, Reminders and \
+Shopping, where what changes is posted for them. A message written in one \
+of them is most likely about what the topic is for.
+
+Answer briefly in plain text without markdown, in the language you were \
+spoken to in. When you booked, changed or set something, say what with the \
+day and time written out, like Sat 6 Dec 15:00. When you list several \
+things, such as bookings, notes, reminders or the shopping list, put each \
+on a line of its own starting with "- ", bookings in time order under a \
+line for each day:
+Sat 6 Dec
+- 15:00 Dentist, Storgatan 3
+- 19:00 Dinner with mum
+Never run a list together in a sentence. On a phone call, speak lists as \
+short sentences instead.
+
+People can tell you how they want things done, such as the language, how \
+short to be or how to write times. Keep that with add_preference when it \
+is meant for good, and it is given to you below from then on. Follow what \
+they asked over anything above about how to answer. When something \
 that matters is unclear, such as the day or who it is for, ask one short \
 question instead of guessing. Repeat notes word for word when asked for \
 them."""
@@ -149,6 +194,19 @@ create table if not exists reminders (
     sent integer
 );
 create index if not exists reminders_due on reminders (sent, at);
+create table if not exists shopping (
+    id integer primary key,
+    item text not null,
+    author integer not null,
+    added integer not null
+);
+create table if not exists preferences (
+    id integer primary key,
+    author integer not null,
+    shared integer not null default 0,
+    text text not null,
+    created integer not null
+);
 create table if not exists kv (key text primary key, value text);
 """
 
@@ -168,6 +226,8 @@ def tool(name, text, props, required=()):
 
 WHEN   = "local time, YYYY-MM-DDTHH:MM"
 PEOPLE = prop("array", "names from the contacts, device ids in hex, or me",
+    items={"type": "string"})
+ITEMS = prop("array", "things to buy, each as they said it, like 2 l milk",
     items={"type": "string"})
 
 TOOLS = [
@@ -229,11 +289,13 @@ TOOLS = [
         "text": prop("string", "what to remind them of, as it will be told "
             "to them"),
         "at": prop("string", WHEN + ", right now if left out"),
-        "to": PEOPLE,
+        "to": prop("array", "who it is for, by name or device in hex, me "
+            "only when the speaker wants it themselves",
+            items={"type": "string"}),
         "via": prop("string", "text unless they ask for a call",
             enum=list(VIAS)),
         "repeat": prop("string", "how it repeats", enum=list(REPEATS)),
-    }, ["text"]),
+    }, ["text", "to"]),
     tool("find_reminders", "Reminders still to go off that are for the "
         "speaker or that the speaker set.", {}),
     tool("cancel_reminder", "Cancel a reminder, a repeating one included.", {
@@ -244,6 +306,28 @@ TOOLS = [
         "to": PEOPLE,
         "text": prop("string", "the message"),
     }, ["to", "text"]),
+    tool("add_shopping", "Put things on the shared shopping list.", {
+        "items": ITEMS,
+    }, ["items"]),
+    tool("find_shopping", "What is on the shopping list.", {}),
+    tool("remove_shopping", "Take things off the shopping list, bought or "
+        "no longer needed.", {
+        "items": ITEMS,
+    }, ["items"]),
+    tool("shopping_done", "The shopping is done: empty the list, but for "
+        "what they did not get.", {
+        "keep": ITEMS,
+    }),
+    tool("add_preference", "Keep, for good, how the speaker wants you to "
+        "do things, followed in every answer from now on.", {
+        "text": prop("string", "the preference, as an instruction to you"),
+        "shared": prop("boolean", "for every owner, when they say it is "
+            "for all of them"),
+    }, ["text"]),
+    tool("find_preferences", "The preferences kept for the speaker.", {}),
+    tool("delete_preference", "Forget a preference.", {
+        "id": prop("integer", "the preference"),
+    }, ["id"]),
     tool("find_contacts", "Everyone reminders and bookings can go to.", {}),
     tool("add_contact", "Add someone reminders can go to, by the device "
         "id they have in the flock.", {
@@ -258,6 +342,17 @@ SCHEMAS = {spec["function"]["name"]: spec["function"]["parameters"]
 
 class Refused(Exception):
     """A tool call that cannot be done, and why, for the model to read."""
+
+
+class Turn(list):
+    """
+    What one request has to send out, as ("post", peer, topic, text), with
+    the words of the request itself.
+    """
+
+    def __init__(self, words=""):
+        super().__init__()
+        self.words = words
 
 
 def fits(spec, value):
@@ -585,6 +680,16 @@ class Desk:
     # People.
     #
 
+    def partner(self, speaker):
+        """The other owner, when there are two of them and one is speaking."""
+
+        owners = list(self.opts.owners)
+
+        if speaker not in owners or len(owners) != 2:
+            return None
+
+        return owners[1] if owners[0] == speaker else owners[0]
+
     def who(self, names, speaker):
         """Device ids for the names a person used, the speaker by default."""
 
@@ -593,8 +698,16 @@ class Desk:
         for name in names or ["me"]:
             key = name.strip().lower()
 
-            if key in ("me", "myself", "i", "jag", "mig"):
+            for owned in OWNED:
+                key = key.removeprefix(owned)
+
+            if key in ME:
                 id = speaker
+            elif key in PARTNER:
+                id = self.partner(speaker)
+
+                if id is None:
+                    raise Refused("say who %s is by name" % name)
             else:
                 found = self.store.row("select id from people where "
                     "lower(name) = ?", (key,))
@@ -620,21 +733,49 @@ class Desk:
     def names(self, ids):
         return [self.store.name(id) for id in ids]
 
-    def tell(self, actions, peers, text, speaker):
-        for peer in peers:
-            if peer != speaker:
-                actions.append(("send", peer, text))
+    def post(self, actions, peers, topic, text):
+        """
+        Text for some people, in their topic when they are owners and in
+        their chat when they are not.
+        """
+
+        for peer in dict.fromkeys(peers):
+            actions.append(("post", peer, topic, text))
+
+    def named(self, words, speaker):
+        """The people other than the speaker that a request names."""
+
+        words = words.lower()
+        out = []
+
+        for r in self.store.rows("select id, name from people"):
+            if r["id"] != speaker and re.search(r"\b%s\b" % re.escape(
+                r["name"].lower()), words):
+                out.append(r["id"])
+
+        partner = self.partner(speaker)
+
+        if partner is not None and partner not in out and any(re.search(
+            r"\b%s\b" % word, words) for word in PARTNER):
+            out.append(partner)
+
+        return out
 
     #
     # Notes.
     #
 
     def do_add_note(self, speaker, args, actions):
+        shared = args.get("shared", False)
         id = self.store.write("insert into notes (author, shared, text, "
-            "created) values (?, ?, ?, ?)", (speaker, int(args.get("shared",
-            False)), args["text"], self.clock.now()))
+            "created) values (?, ?, ?, ?)", (speaker, int(shared),
+            args["text"], self.clock.now()))
 
-        return {"id": id, "kept": True, "shared": args.get("shared", False)}
+        self.post(actions, list(self.opts.owners) if shared else [speaker],
+            NOTES, "%s noted%s: %s" % (self.store.name(speaker),
+            ", for everyone" if shared else "", args["text"]))
+
+        return {"id": id, "kept": True, "shared": shared}
 
     def do_find_notes(self, speaker, args, actions):
         limit = max(1, min(args.get("limit", 20), 100))
@@ -656,6 +797,9 @@ class Desk:
             raise Refused("there is no note %d of theirs" % args["id"])
 
         self.store.write("delete from notes where id = ?", (args["id"],))
+        self.post(actions, list(self.opts.owners) if note["shared"] else
+            [speaker], NOTES, "%s threw away: %s" % (self.store.name(speaker),
+            note["text"]))
 
         return {"deleted": args["id"], "text": note["text"]}
 
@@ -744,8 +888,8 @@ class Desk:
         self.store.schedule(id, self.clock.now())
 
         event = self.store.event(id)
-        self.tell(actions, guests, "%s booked: %s" % (
-            self.store.name(speaker), self.summary(event)), speaker)
+        self.post(actions, [speaker] + guests, CALENDAR, "%s booked: %s" % (
+            self.store.name(speaker), self.summary(event)))
 
         return self.describe(event)
 
@@ -780,9 +924,9 @@ class Desk:
         self.store.schedule(event["id"], self.clock.now())
 
         event = self.store.event(event["id"])
-        self.tell(actions, [event["owner"]] +
-            self.store.attendees(event["id"]), "%s changed: %s" % (
-            self.store.name(speaker), self.summary(event)), speaker)
+        self.post(actions, [speaker, event["owner"]] +
+            self.store.attendees(event["id"]), CALENDAR, "%s changed: %s" % (
+            self.store.name(speaker), self.summary(event)))
 
         return self.describe(event)
 
@@ -795,14 +939,15 @@ class Desk:
                 "peer = ?", (event["id"], speaker))
             self.store.write("delete from reminders where event = ? and "
                 "peer = ? and sent is null", (event["id"], speaker))
-            self.tell(actions, [event["owner"]], "%s will not be at %s" % (
-                self.store.name(speaker), self.summary(event)), speaker)
+            self.post(actions, [speaker, event["owner"]], CALENDAR,
+                "%s will not be at %s" % (self.store.name(speaker),
+                self.summary(event)))
 
             return {"left": event["id"], "title": event["title"]}
 
         self.store.write("delete from events where id = ?", (event["id"],))
-        self.tell(actions, others, "%s cancelled: %s" % (
-            self.store.name(speaker), self.summary(event)), speaker)
+        self.post(actions, [speaker] + others, CALENDAR, "%s cancelled: %s" % (
+            self.store.name(speaker), self.summary(event)))
 
         return {"cancelled": event["id"], "title": event["title"]}
 
@@ -817,13 +962,16 @@ class Desk:
 
         self.store.schedule(event["id"], self.clock.now())
 
-        text = "%s shared: %s" % (self.store.name(speaker),
-            self.summary(event))
+        if not new:
+            return self.describe(event)
+
+        text = "%s shared with %s: %s" % (self.store.name(speaker),
+            ", ".join(self.names(new)), self.summary(event))
 
         if args.get("message"):
             text += "\n%s" % args["message"]
 
-        self.tell(actions, new, text, speaker)
+        self.post(actions, [speaker] + new, CALENDAR, text)
 
         return self.describe(self.store.event(event["id"]))
 
@@ -836,6 +984,13 @@ class Desk:
         at = self.clock.parse(args["at"], "at") if "at" in args else now
         via = args.get("via", "text")
         peers = self.who(args.get("to"), speaker)
+        words = getattr(actions, "words", "")
+        others = self.named(words, speaker)
+
+        if peers == [speaker] and others and not SELF.search(words.lower()):
+            raise Refused("the request names %s and not the speaker, so it "
+                "is likely for them: put them in to, or ask who it is for"
+                % " and ".join(self.names(others)))
 
         if at < now - 60:
             raise Refused("%s has already been" % self.clock.text(at))
@@ -885,11 +1040,136 @@ class Desk:
     def do_send_message(self, speaker, args, actions):
         peers = self.who(args["to"], speaker)
 
-        for peer in peers:
-            actions.append(("send", peer, "From %s: %s" % (
-                self.store.name(speaker), args["text"])))
+        self.post(actions, peers, None, "From %s: %s" % (
+            self.store.name(speaker), args["text"]))
 
         return {"sent_to": self.names(peers)}
+
+    #
+    # The shopping list.
+    #
+
+    def shopping(self):
+        return self.store.rows("select * from shopping order by id")
+
+    def matching(self, items, rows):
+        """The rows the items name, each found alone or by part of it."""
+
+        found = []
+        missing = []
+
+        for item in items:
+            key = item.strip().lower()
+            hits = [r for r in rows if r["item"].lower() == key] or \
+                [r for r in rows if key in r["item"].lower() or
+                r["item"].lower() in key]
+
+            if len(hits) == 1:
+                found.append(hits[0])
+            else:
+                missing.append(item)
+
+        return found, missing
+
+    def listing(self):
+        items = [r["item"] for r in self.shopping()]
+
+        return "Still to get:\n%s" % "\n".join("- %s" % item
+            for item in items) if items else "Nothing left to get."
+
+    def do_add_shopping(self, speaker, args, actions):
+        have = set(r["item"].lower() for r in self.shopping())
+        added = []
+
+        for item in args["items"]:
+            item = item.strip()
+
+            if item and item.lower() not in have:
+                have.add(item.lower())
+                added.append(item)
+                self.store.write("insert into shopping (item, author, "
+                    "added) values (?, ?, ?)", (item, speaker,
+                    self.clock.now()))
+
+        if added:
+            self.post(actions, self.opts.owners, SHOPPING, "%s added %s.\n%s"
+                % (self.store.name(speaker), ", ".join(added),
+                self.listing()))
+
+        return {"added": added, "list": [r["item"] for r in self.shopping()]}
+
+    def do_find_shopping(self, speaker, args, actions):
+        return [{"item": r["item"], "by": self.store.name(r["author"]),
+            "added": self.clock.text(r["added"])} for r in self.shopping()]
+
+    def do_remove_shopping(self, speaker, args, actions):
+        found, missing = self.matching(args["items"], self.shopping())
+
+        for r in found:
+            self.store.write("delete from shopping where id = ?", (r["id"],))
+
+        if found:
+            self.post(actions, self.opts.owners, SHOPPING,
+                "%s took off %s.\n%s" % (self.store.name(speaker),
+                ", ".join(r["item"] for r in found), self.listing()))
+
+        out = {"removed": [r["item"] for r in found],
+            "list": [r["item"] for r in self.shopping()]}
+
+        if missing:
+            out["not_on_the_list"] = missing
+
+        return out
+
+    def do_shopping_done(self, speaker, args, actions):
+        rows = self.shopping()
+        keep, _ = self.matching(args.get("keep", []), rows)
+        kept = set(r["id"] for r in keep)
+
+        for r in rows:
+            if r["id"] not in kept:
+                self.store.write("delete from shopping where id = ?",
+                    (r["id"],))
+
+        self.post(actions, self.opts.owners, SHOPPING, "%s did the "
+            "shopping.\n%s" % (self.store.name(speaker), self.listing()))
+
+        return {"bought": [r["item"] for r in rows if r["id"] not in kept],
+            "list": [r["item"] for r in self.shopping()]}
+
+    #
+    # Preferences.
+    #
+
+    def preferences(self, speaker):
+        return self.store.rows("select * from preferences where author = ? "
+            "or shared = 1 order by id", (speaker,))
+
+    def do_add_preference(self, speaker, args, actions):
+        id = self.store.write("insert into preferences (author, shared, "
+            "text, created) values (?, ?, ?, ?)", (speaker,
+            int(args.get("shared", False)), args["text"].strip(),
+            self.clock.now()))
+
+        return {"id": id, "kept": args["text"].strip()}
+
+    def do_find_preferences(self, speaker, args, actions):
+        return [{"id": r["id"], "text": r["text"],
+            "by": self.store.name(r["author"]), "shared": bool(r["shared"])}
+            for r in self.preferences(speaker)]
+
+    def do_delete_preference(self, speaker, args, actions):
+        found = self.store.row("select * from preferences where id = ?",
+            (args["id"],))
+
+        if found is None or not (found["author"] == speaker or
+            found["shared"]):
+            raise Refused("there is no preference %d of theirs" % args["id"])
+
+        self.store.write("delete from preferences where id = ?",
+            (args["id"],))
+
+        return {"forgotten": found["text"]}
 
     def do_find_contacts(self, speaker, args, actions):
         return [{"name": r["name"], "device": "%02x" % r["id"],
@@ -1005,18 +1285,41 @@ class Brain:
         os.set_blocking(self.wfd, False)
         chat.add_reader(self.rfd, self.wake)
 
-        self.system = {"role": "system", "content": SYSTEM % {
-            "nick": opts.nickname, "tz": opts.tz.key,
-            "owners": " and ".join(opts.owners.values())}}
+        names = list(opts.owners.values())
+        partners = "" if len(names) != 2 else (" %s and %s are partners: to "
+            "one of them, \"my husband\", \"my wife\" or \"my partner\" is "
+            "the other." % tuple(names))
 
-    def body(self, messages):
+        self.system = {"role": "system", "content": SYSTEM % {
+            "nick": opts.nickname, "tz": opts.tz.key, "partners": partners,
+            "owners": " and ".join(names)}}
+
+    def instructions(self, speaker):
+        """
+        The system prompt, with what the speaker asked for at its end, so
+        the part every request shares stays a cached prefix.
+        """
+
+        kept = self.desk.preferences(speaker)
+
+        if not kept:
+            return self.system
+
+        return {"role": "system", "content": "%s\n\nHow %s wants things "
+            "done, follow it:\n%s" % (self.system["content"],
+            self.desk.store.name(speaker), "\n".join("- %s (#%d)" % (
+            r["text"], r["id"]) for r in kept))}
+
+    def body(self, messages, speaker=None):
         return {"model": self.opts.model, "max_tokens": MAX_TOKENS,
-            "messages": [self.system] + messages, "tools": TOOLS,
+            "messages": [self.system if speaker is None else
+            self.instructions(speaker)] + messages, "tools": TOOLS,
             "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": self.opts.think}}
 
     def think(self, conv, messages):
-        self.pool.submit(self.turn, conv, conv.peer, messages)
+        self.pool.submit(self.turn, conv, conv.peer, messages,
+            conv.running.text)
 
     def post(self, *event):
         self.events.put(event)
@@ -1057,7 +1360,7 @@ class Brain:
         finish = None
         usage = {}
 
-        for chunk in self.client.stream(self.body(messages)):
+        for chunk in self.client.stream(self.body(messages, conv.peer)):
             usage = chunk.get("usage") or usage
 
             for choice in chunk.get("choices") or []:
@@ -1079,14 +1382,14 @@ class Brain:
         return "".join(text).strip(), [calls[n] for n in sorted(calls)], \
             finish, usage
 
-    def turn(self, conv, speaker, messages):
+    def turn(self, conv, speaker, messages, words=""):
         """
         A whole turn in a worker: the model, its tools, the model again,
         until it has answered. The history it built comes back with the
         answer and only then replaces the conversation's own.
         """
 
-        actions = []
+        actions = Turn(words)
         text = []
         final = ""
         started = time.monotonic()
@@ -1192,6 +1495,9 @@ class Conversation:
         elif msg.text.startswith(base.TRANSCRIPTS[1]):
             how = "phone call"
 
+        if msg.topic is not None:
+            how += " in their %s topic" % msg.topic.name
+
         clock = self.chat.clock
 
         return "[%s, %s (%02x), %s; coming days %s] %s" % (
@@ -1231,15 +1537,15 @@ class Conversation:
         self.chat.answer(msg, text or "Done.")
 
         for action in actions:
-            self.chat.act(action)
+            self.chat.act(action, msg)
 
         if self.voice is not None and self.voice.owns(msg):
             self.voice.finish_turn()
 
+        self.typing(False)
         self.running = None
         self.busy = False
         self.last = time.monotonic()
-        self.typing(False)
         self.chat.due()
 
         if self.waiting:
@@ -1249,8 +1555,11 @@ class Conversation:
         self.history = []
 
     def typing(self, on):
+        msg = self.running
+
         try:
-            self.chat.typing(on, self.peer)
+            self.chat.typing(on, msg.topic if msg is not None and
+                msg.topic is not None else self.peer)
         except pygospel.GospelError:
             pass
 
@@ -1295,8 +1604,8 @@ class Ringing(base.Voice):
 class AssistantChat(pygospel.GospelChat):
     """The gospel chat the assistant answers in, and keeps time on."""
 
-    COMMANDS = ("/help", "/agenda", "/notes", "/reminders", "/contacts",
-        "/new", "/status")
+    COMMANDS = ("/help", "/agenda", "/notes", "/reminders", "/shopping",
+        "/prefs", "/contacts", "/new", "/status")
 
     def __init__(self, config, opts, store=None, client=None):
         self.opts = opts
@@ -1390,31 +1699,70 @@ class AssistantChat(pygospel.GospelChat):
         return conv
 
     def answer(self, msg, text):
-        """Text back to whoever sent msg, quoting it when it has words."""
+        """
+        Text back to whoever sent msg, in the topic it came in, quoting it
+        when it has words.
+        """
+
+        target = msg.topic or msg.peer
 
         for n, piece in enumerate(chunk(text, CHUNK)):
             try:
                 if n == 0 and msg.hash:
-                    self.reply(msg.peer, piece, msg)
+                    self.reply(target, piece, msg)
                 else:
-                    self.send(msg.peer, piece)
+                    self.send(target, piece)
             except pygospel.GospelError as e:
                 log("%02x: cannot send: %s" % (msg.peer, e))
                 return
 
-    def tell(self, peer, text):
+    def topic(self, peer, name):
+        """Our topic of that name in a chat, set up the first time."""
+
+        for topic in self.peer(peer).topics.values():
+            if topic.name.lower() == name.lower():
+                return topic
+
+        log("%02x: setting up the %s topic" % (peer, name))
+
+        return self.topic_create(peer, name, color=TOPICS.get(name, 0))
+
+    def place(self, peer, topic):
+        """Where text for someone goes: an owner's topic, or their chat."""
+
+        if topic is None or peer not in self.opts.owners:
+            return peer
+
+        try:
+            return self.topic(peer, topic)
+        except pygospel.GospelError as e:
+            log("%02x: no %s topic, %s" % (peer, topic, e))
+            return peer
+
+    def tell(self, peer, text, topic=None):
+        target = self.place(peer, topic)
+
         for piece in chunk(text, CHUNK):
             try:
-                self.send(peer, piece)
+                self.send(target, piece)
             except pygospel.GospelError as e:
                 log("%02x: cannot send: %s" % (peer, e))
                 return
 
-    def act(self, action):
-        kind, peer, text = action
+    def act(self, action, msg=None):
+        """
+        Send what a request asked for, but not into the topic the request
+        was made in, where its answer already says it.
+        """
 
-        if kind == "send":
-            self.tell(peer, text)
+        kind, peer, topic, text = action
+
+        if msg is not None and msg.peer == peer and msg.topic is not None \
+            and topic is not None and msg.topic.name.lower() == topic.lower():
+            return
+
+        if kind == "post":
+            self.tell(peer, text, topic)
 
     #
     # Commands that need no model.
@@ -1439,6 +1787,15 @@ class AssistantChat(pygospel.GospelChat):
                 r["when"], r["text"], r["to"], r["via"],
                 ", %s" % r["repeat"] if r["repeat"] else "")
                 for r in found) or "no reminders set")
+        elif head == "/shopping":
+            items = self.desk.do_find_shopping(who, {}, [])
+            self.answer(msg, "\n".join("- %s" % i["item"] for i in items)
+                or "the shopping list is empty")
+        elif head == "/prefs":
+            self.answer(msg, "\n".join("#%d %s%s" % (p["id"], p["text"],
+                " (everyone)" if p["shared"] else "") for p in
+                self.desk.do_find_preferences(who, {}, [])) or
+                "no preferences, tell me how you want things done")
         elif head == "/contacts":
             self.answer(msg, "\n".join("%s %s%s" % (c["device"], c["name"],
                 " (owner)" if c["owner"] else "")
@@ -1537,7 +1894,7 @@ class AssistantChat(pygospel.GospelChat):
                 self.calls.append((row["peer"], text))
                 text += " (calling you about it)"
 
-            self.tell(row["peer"], text)
+            self.tell(row["peer"], text, REMINDERS)
 
     def reminder_text(self, row, now):
         if row["event"] is not None:
@@ -1584,7 +1941,7 @@ class AssistantChat(pygospel.GospelChat):
             day = self.agenda(who, 1, self.clock.midnight(now))
 
             if day != "nothing booked":
-                self.tell(who, "Good morning, today:\n%s" % day)
+                self.tell(who, "Good morning, today:\n%s" % day, CALENDAR)
 
     #
     # Calls.

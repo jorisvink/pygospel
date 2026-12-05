@@ -135,29 +135,42 @@ def opts(**kwargs):
 
 def home(*replies, **kwargs):
     fakekyrka.install(pygospel, fakekyrka.Network())
+    os.environ["XDG_STATE_HOME"] = tempfile.mkdtemp()
 
     model = Model(*replies)
     chat = assistant.AssistantChat(CONFIG, opts(**kwargs),
         assistant.Store(":memory:"), model)
     chat.model = model
     chat.sent = []
+    chat.into = []
     chat.clock.now = lambda: chat.now
     chat.now = NOW
-    chat.send = lambda peer, words, ref=None, topic=None: \
-        chat.sent.append((peer, words))
-    chat.reply = lambda peer, words, to, ref=None, topic=None: \
-        chat.sent.append((peer, words))
+    chat.send = lambda target, words, ref=None, topic=None: \
+        sent(chat, target, words)
+    chat.reply = lambda target, words, to, ref=None, topic=None: \
+        sent(chat, target, words)
     chat.typing = lambda on, peer=None: None
 
     brain = chat.brain
     brain.think = lambda conv, messages: (brain.turn(conv, conv.peer,
-        messages), brain.wake(None))
+        messages, conv.running.text), brain.wake(None))
 
     return chat
 
 
-def say(chat, words, peer=BOB):
-    chat.on_message(pygospel.Message(words, peer=peer))
+def sent(chat, target, words):
+    """What went out, by device, and which topic it went into."""
+
+    if isinstance(target, pygospel.Topic):
+        chat.sent.append((target.peer, words))
+        chat.into.append(target.name)
+    else:
+        chat.sent.append((target, words))
+        chat.into.append(None)
+
+
+def say(chat, words, peer=BOB, topic=None):
+    chat.on_message(pygospel.Message(words, peer=peer, topic=topic))
 
 
 def tool(chat, name, args, speaker=BOB):
@@ -187,8 +200,11 @@ def test_shared_booking_reminds_both_and_tells_the_other():
     check("both reminded half an hour before", reminders(chat),
         [(BOB, at(2026, 12, 6, 14, 30), "text"),
         (ALICE, at(2026, 12, 6, 14, 30), "text")])
-    check("she hears of it", actions, [("send", ALICE,
-        "bob booked: Dentist, Sun 6 Dec 15:00, at Storgatan 3")])
+    check("both see it in their calendar", actions, [
+        ("post", BOB, "Calendar", "bob booked: Dentist, Sun 6 Dec 15:00, "
+        "at Storgatan 3"),
+        ("post", ALICE, "Calendar", "bob booked: Dentist, Sun 6 Dec 15:00, "
+        "at Storgatan 3")])
     chat.close()
 
 
@@ -202,8 +218,9 @@ def test_moving_a_booking_moves_its_reminders():
     check("the old reminders are gone", reminders(chat),
         [(BOB, at(2026, 12, 7, 18, 0), "text"),
         (ALICE, at(2026, 12, 7, 18, 0), "text")])
-    check("she hears it moved", actions, [("send", ALICE,
-        "bob changed: Dinner, Mon 7 Dec 19:00")])
+    check("both see it moved, once each", actions, [
+        ("post", BOB, "Calendar", "bob changed: Dinner, Mon 7 Dec 19:00"),
+        ("post", ALICE, "Calendar", "bob changed: Dinner, Mon 7 Dec 19:00")])
     chat.close()
 
 
@@ -220,7 +237,7 @@ def test_a_guest_leaves_a_booking_the_owner_keeps():
         speaker=ALICE)[0], [])
     check("only his reminder is left", reminders(chat),
         [(BOB, at(2026, 12, 6, 18, 30), "text")])
-    check("he hears of it", actions[0][1], BOB)
+    check("he hears of it", [a[1] for a in actions], [ALICE, BOB])
     chat.close()
 
 
@@ -255,9 +272,10 @@ def test_a_reminder_goes_to_a_contact_and_says_who_from():
 
     chat.now = at(2026, 12, 5, 12, 10)
     chat.due()
-    check("both told, her by name of who set it", sorted(chat.sent),
-        [(BOB, "Reminder: call the plumber"),
-        (MUM, "Reminder: call the plumber (from bob)")])
+    check("both told, her by name of who set it", sorted(zip(chat.sent,
+        chat.into), key=str), [((BOB, "Reminder: call the plumber"),
+        "Reminders"), ((MUM, "Reminder: call the plumber (from bob)"),
+        None)])
 
     chat.due()
     check("once only", len(chat.sent), 2)
@@ -331,8 +349,9 @@ def test_a_turn_runs_the_tools_and_answers():
         [text("Kept: buy milk.")])
     say(chat, "note buy milk")
 
-    check("only the answer goes back", chat.sent, [(BOB,
-        "Kept: buy milk.")])
+    check("only the answer goes back, and the note to his notes",
+        list(zip(chat.sent, chat.into)), [((BOB, "Kept: buy milk."), None),
+        ((BOB, "bob noted: buy milk"), "Notes")])
     check("the note is kept", chat.store.row("select text from notes")[0],
         "buy milk")
 
@@ -473,6 +492,161 @@ def test_people_are_found_by_name_or_device():
 
     tool(chat, "add_contact", {"name": "Carol", "device": "0a"})
     check("until she is added", desk.who(["carol"], BOB), [0x0a])
+    chat.close()
+
+
+def test_the_partner_is_the_other_owner():
+    chat = home()
+    desk = chat.desk
+
+    check("her husband", desk.who(["my husband"], ALICE), [BOB])
+    check("his wife", desk.who(["Wife"], BOB), [ALICE])
+    check("in swedish", desk.who(["min man"], ALICE), [BOB])
+
+    try:
+        desk.who(["my wife"], MUM)
+        ok("a contact has no partner here", False)
+    except assistant.Refused:
+        ok("a contact has no partner here", True)
+
+    chat.close()
+
+
+def test_a_reminder_for_someone_else_never_lands_on_the_speaker():
+    check("it has to say who it is for", assistant.invalid(
+        assistant.SCHEMAS["add_reminder"], {"text": "x"}), "to is missing")
+
+    chat = home([use("add_reminder", {"text": "call the bank",
+        "at": "2026-12-05T17:00", "to": ["me"]})],
+        [use("add_reminder", {"text": "call the bank",
+        "at": "2026-12-05T17:00", "to": ["bob"]}, "t2")],
+        [text("I'll remind Bob at 17:00.")])
+    say(chat, "remind bob at five to call the bank", peer=ALICE)
+
+    refused = chat.model.asked[1]["messages"][-1]["content"]
+    ok("to her is refused", refused.startswith("error: "))
+    ok("saying whom she named", "bob" in refused)
+    check("it went to him", reminders(chat),
+        [(BOB, at(2026, 12, 5, 17, 0), "text")])
+
+    chat = home([use("add_reminder", {"text": "milk",
+        "at": "2026-12-05T17:00", "to": ["me"]})], [text("Set.")])
+    say(chat, "remind my husband to buy milk at 5", peer=ALICE)
+    ok("so is to her when she says husband",
+        chat.model.asked[1]["messages"][-1]["content"].startswith("error: "))
+    check("nothing set", reminders(chat), [])
+
+    chat = home([use("add_reminder", {"text": "call bob",
+        "at": "2026-12-05T17:00", "to": ["me"]})], [text("Set.")])
+    say(chat, "remind me to call bob at five", peer=ALICE)
+    check("but remind me to call him is hers", reminders(chat),
+        [(ALICE, at(2026, 12, 5, 17, 0), "text")])
+    chat.close()
+
+
+def test_the_shopping_list_is_shared():
+    chat = home()
+    out, actions = tool(chat, "add_shopping", {"items": ["2 l milk",
+        "bread"]})
+
+    check("on the list", out["list"], ["2 l milk", "bread"])
+    check("both see it in shopping", actions, [
+        ("post", BOB, "Shopping", "bob added 2 l milk, bread.\n"
+        "Still to get:\n- 2 l milk\n- bread"),
+        ("post", ALICE, "Shopping", "bob added 2 l milk, bread.\n"
+        "Still to get:\n- 2 l milk\n- bread")])
+
+    out, actions = tool(chat, "add_shopping", {"items": ["Bread", "eggs"]},
+        speaker=ALICE)
+    check("only once each", out["added"], ["eggs"])
+
+    out, actions = tool(chat, "remove_shopping", {"items": ["milk",
+        "cheese"]}, speaker=ALICE)
+    check("found by part of it", out["removed"], ["2 l milk"])
+    check("and what was not there", out["not_on_the_list"], ["cheese"])
+    check("told", actions[0][3], "alice took off 2 l milk.\n"
+        "Still to get:\n- bread\n- eggs")
+
+    out, actions = tool(chat, "shopping_done", {"keep": ["eggs"]})
+    check("done, but for the eggs", (out["bought"], out["list"]),
+        (["bread"], ["eggs"]))
+    check("said so", actions[1], ("post", ALICE, "Shopping",
+        "bob did the shopping.\nStill to get:\n- eggs"))
+
+    tool(chat, "shopping_done", {})
+    check("all gone", tool(chat, "find_shopping", {})[0], [])
+
+    say(chat, "/shopping", peer=ALICE)
+    check("without the model", chat.sent, [(ALICE,
+        "the shopping list is empty")])
+    chat.close()
+
+
+def test_topics_carry_what_changes():
+    chat = home([use("add_shopping", {"items": ["milk"]})],
+        [text("Milk is on the list.")])
+    shopping = chat.topic(BOB, "Shopping")
+
+    check("set up once", chat.topic(BOB, "shopping"), shopping)
+    check("in his chat, green", (shopping.peer, shopping.color),
+        (BOB, assistant.TOPICS["Shopping"]))
+
+    say(chat, "milk", topic=shopping)
+    ok("the model hears where it was written", "chat in their Shopping "
+        "topic;" in chat.model.asked[0]["messages"][1]["content"])
+    check("answered there, and her topic told, not his again",
+        list(zip(chat.sent, chat.into)), [
+        ((BOB, "Milk is on the list."), "Shopping"),
+        ((ALICE, "bob added milk.\nStill to get:\n- milk"), "Shopping")])
+
+    chat.sent, chat.into = [], []
+    tool(chat, "add_reminder", {"text": "bins", "at": "2026-12-05T12:00"})
+    tool(chat, "add_reminder", {"text": "pills", "at": "2026-12-05T12:00"})
+    chat.due()
+    check("reminders go off in reminders", chat.into, ["Reminders"] * 2)
+    check("one topic of each", sorted(t.name for t in
+        chat.peer(BOB).topics.values()), ["Reminders", "Shopping"])
+
+    chat.sent, chat.into = [], []
+    chat.opts.morning = (7, 0)
+    tool(chat, "add_event", {"title": "Dentist", "start": "2026-12-05T15:00"})
+    chat.morning()
+    check("the day comes in the calendar", list(zip(chat.sent, chat.into)),
+        [((BOB, "Good morning, today:\nSat 5 Dec\n  15:00 Dentist"),
+        "Calendar")])
+    chat.close()
+
+
+def test_preferences_are_kept_and_followed():
+    chat = home([use("add_preference", {"text": "answer in Swedish"})],
+        [text("Okej.")], [text("Hej.")], [text("Hi.")])
+    say(chat, "from now on always answer in swedish")
+    say(chat, "hello")
+
+    system = chat.model.asked[2]["messages"][0]["content"]
+    ok("his next request carries it", system.endswith("How bob wants things "
+        "done, follow it:\n- answer in Swedish (#1)"))
+    ok("after the part every request shares", system.startswith(
+        chat.brain.system["content"]))
+
+    say(chat, "hello", peer=ALICE)
+    check("hers does not", chat.model.asked[3]["messages"][0]["content"],
+        chat.brain.system["content"])
+
+    chat.sent = []
+    say(chat, "/prefs")
+    check("listed", chat.sent, [(BOB, "#1 answer in Swedish")])
+
+    try:
+        tool(chat, "delete_preference", {"id": 1}, speaker=ALICE)
+        ok("she cannot forget his", False)
+    except assistant.Refused:
+        ok("she cannot forget his", True)
+
+    tool(chat, "add_preference", {"text": "24 hour times", "shared": True},
+        speaker=ALICE)
+    check("a shared one is his too", [p["text"] for p in tool(chat,
+        "find_preferences", {})[0]], ["answer in Swedish", "24 hour times"])
     chat.close()
 
 

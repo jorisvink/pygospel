@@ -520,8 +520,8 @@ it an answer.
 
 # A household assistant
 
-`examples/assistant.py` is a peer that keeps notes, a shared calendar and
-reminders for a household, asked in your own words by chat, voice message
+`examples/assistant.py` is a peer that keeps notes, a shared calendar,
+reminders and a shopping list for a household, asked in your own words by chat, voice message
 or phone call:
 
 ```
@@ -536,6 +536,17 @@ shared with it and reminders sent to it, by text or by a call that speaks
 them, but what it says is not taken as a request. More contacts can be added
 from the chat, "add carol as 0a".
 
+What changes is posted in topics of each person's chat with it: Calendar
+for bookings and the morning's day, Notes, Reminders, where reminders go
+off, and Shopping, the list the persons share, which empties when one of
+them says the shopping is done. A message written in a topic is answered
+there. A contact has no topics and gets its messages in the chat.
+
+Lists come one thing to a line, bookings under their day. A person can say
+how they want things done, "always answer in Swedish", and that is kept
+and given to the model in every request of theirs from then on; `/prefs`
+lists it.
+
 There is no agent process behind it. Each turn is a streamed request to an
 OpenAI compatible chat completions API, with the notes, the calendar and the
 reminders as tools on a SQLite file, `assistant.db` under the state
@@ -545,7 +556,8 @@ directory, and it runs in a worker thread so the loop never waits on it.
 `--tool-call-parser` to take tools. The model's thinking stays off unless
 you pass `--think`, since these requests are answered sooner without it.
 
-`/agenda`, `/notes`, `/reminders` and `/contacts` answer straight from the
+`/agenda`, `/notes`, `/reminders`, `/shopping`, `/prefs` and `/contacts`
+answer straight from the
 database without asking the model, and `/new` starts the conversation over.
 A conversation also starts over after `--forget` minutes of quiet; what was
 stored stays.
