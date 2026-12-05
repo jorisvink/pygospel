@@ -1642,7 +1642,21 @@ class AssistantChat(pygospel.GospelChat):
     #
 
     def allowed(self, msg):
-        return msg.group is None and msg.author in self.opts.owners
+        if msg.group is not None or msg.author not in self.opts.owners:
+            return False
+
+        self.topics(msg.peer)
+
+        return True
+
+    def topics(self, peer):
+        """Every topic of ours in an owner's chat, the missing ones set up."""
+
+        for name in TOPICS:
+            try:
+                self.topic(peer, name)
+            except pygospel.GospelError as e:
+                log("%02x: no %s topic, %s" % (peer, name, e))
 
     def on_message(self, msg):
         text = msg.text.strip()

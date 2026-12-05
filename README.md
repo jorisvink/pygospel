@@ -539,8 +539,9 @@ from the chat, "add carol as 0a".
 What changes is posted in topics of each person's chat with it: Calendar
 for bookings and the morning's day, Notes, Reminders, where reminders go
 off, and Shopping, the list the persons share, which empties when one of
-them says the shopping is done. A message written in a topic is answered
-there. A contact has no topics and gets its messages in the chat.
+them says the shopping is done. Any missing topic is set up whenever a person
+writes to it. A message written in a topic is answered there. A contact
+has no topics and gets its messages in the chat.
 
 Lists come one thing to a line, bookings under their day. A person can say
 how they want things done, "always answer in Swedish", and that is kept

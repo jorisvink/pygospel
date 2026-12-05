@@ -605,7 +605,7 @@ def test_topics_carry_what_changes():
     chat.due()
     check("reminders go off in reminders", chat.into, ["Reminders"] * 2)
     check("one topic of each", sorted(t.name for t in
-        chat.peer(BOB).topics.values()), ["Reminders", "Shopping"])
+        chat.peer(BOB).topics.values()), sorted(assistant.TOPICS))
 
     chat.sent, chat.into = [], []
     chat.opts.morning = (7, 0)
@@ -647,6 +647,25 @@ def test_preferences_are_kept_and_followed():
         speaker=ALICE)
     check("a shared one is his too", [p["text"] for p in tool(chat,
         "find_preferences", {})[0]], ["answer in Swedish", "24 hour times"])
+    chat.close()
+
+
+def test_a_message_sets_up_the_missing_topics():
+    chat = home([text("Hi.")])
+    chat.topic(BOB, "Notes")
+    notes = chat.peer(BOB).topics.copy()
+    say(chat, "hello")
+
+    check("all of them, for him", sorted(t.name for t in
+        chat.peer(BOB).topics.values()), sorted(assistant.TOPICS))
+    ok("the one he had is kept", set(notes) <= set(chat.peer(BOB).topics))
+    check("none for her yet", chat.peer(ALICE).topics, {})
+
+    say(chat, "/help", peer=ALICE)
+    check("a command does it too", len(chat.peer(ALICE).topics), 4)
+
+    say(chat, "hello", peer=MUM)
+    check("never for a contact", chat.peer(MUM).topics, {})
     chat.close()
 
 
